@@ -1,0 +1,10 @@
+# ESP-IDF Partition Table
+# Name, Type, SubType, Offset, Size, Flags
+# 16MB Flash (ESP32-P4X-EYE 板载 16MB SPI Flash):
+#   nvs(32K) + phy_init(4K) + otadata(8K) + ota_0(5MB) + ota_1(5MB) + spiffs(剩余~5.8MB)
+nvs,data,nvs,0x11000,0x8000,,
+phy_init,data,phy,0x1F000,0x1000,,
+otadata,data,ota,0x20000,0x2000,,
+ota_0,app,ota_0,0x30000,0x500000,,
+ota_1,app,ota_1,0x530000,0x500000,,
+spiffs,data,spiffs,0xA30000,0x5D0000,,

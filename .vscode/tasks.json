@@ -1,0 +1,14 @@
+{
+	"version": "2.0.0",
+	"tasks": [
+		{
+			"label": "ESP_P4_CAT build",
+			"type": "shell",
+			"command": "powershell.exe -ExecutionPolicy Bypass -File O:\\Soft\\ESPIDF_Project\\ESP_P4_CAT\\build_esp.ps1",
+			"problemMatcher": [
+				"$gcc"
+			],
+			"group": "build"
+		}
+	]
+}

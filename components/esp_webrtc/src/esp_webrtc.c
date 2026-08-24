@@ -1,0 +1,1194 @@
+/**
+ * ESPRESSIF MIT License
+ *
+ * Copyright (c) 2025 <ESPRESSIF SYSTEMS (SHANGHAI) CO., LTD>
+ *
+ * Permission is hereby granted for use on all ESPRESSIF SYSTEMS products, in which case,
+ * it is free of charge, to any person obtaining a copy of this software and associated
+ * documentation files (the "Software"), to deal in the Software without restriction, including
+ * without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense,
+ * and/or sell copies of the Software, and to permit persons to whom the Software is furnished
+ * to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all copies or
+ * substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+ * FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+ * COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+ * IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+ * CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+ *
+ */
+
+#include <stdio.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
+#include <sys/time.h>
+#include <sys/param.h>
+#include "esp_log.h"
+#include "media_lib_os.h"
+#include "esp_timer.h"
+#include "esp_webrtc.h"
+#include "esp_codec_dev.h"
+#include "esp_webrtc_defaults.h"
+#include "esp_capture_sink.h"
+/* B 方案: V4L2 M2M 硬件编码 (esp32p4_rtsp_demo 方式), 替代 esp_capture 内部编码器 */
+#include "v4l2_m2m.h"
+
+/* 强制引用 udp_hook.c 的强 udp_socket_sendto 覆盖 (WEAK 版在 esp_peer 组件):
+ * 归档库按需提取, 无人引用则 udp_hook.o 不进链接, WEAK 版本胜出 -> 平滑发包失效.
+ * used 全局变量引用函数地址, 链接器必然提取 udp_hook.o. */
+extern int udp_socket_sendto(void *udp_socket, void *addr, const unsigned char *buf, int len);
+static const void *s_udp_hook_keep __attribute__((used)) = (const void *)&udp_socket_sendto;
+
+/* media_send_task 轮询间隔 (ms): 40ms 匹配视频编码 25fps (40ms/帧), 与编码节奏对齐,
+ * 减少 CPU 开销 (esp_peer_send_video 调用频率减半), 循环取空队列保证不丢帧.
+ * ⚠️ 曾用 20ms 轮询 (每帧轮询 2 次), 浪费 CPU; 40ms 轮询一次最多积累 1~2 帧,
+ * while 循环取空仍满 25fps. */
+#define AUDIO_FRAME_INTERVAL (5)
+#define VIDEO_TARGET_FPS    (25)   /* 硬限投递帧率: 每帧严格 40ms 节奏, 编码快则补 sleep,
+                                       * 编码慢则让行 (1080p enc ~35-40ms, 基本刚好) */
+#define VIDEO_FRAME_INTERVAL_US (1000000 / VIDEO_TARGET_FPS)
+#define STR_SAME(a, b)       (strncmp(a, b, sizeof(b) - 1) == 0)
+#define GOTO_LABEL_ON_NULL(label, ptr, code) if (ptr == NULL) {   \
+    ret = code;                                                   \
+    goto label;                                                   \
+}
+
+#define SAFE_FREE(ptr) if (ptr) {   \
+    free(ptr);                      \
+    ptr = NULL;                     \
+}
+#define PC_EXIT_BIT      (1 << 0)
+#define PC_PAUSED_BIT    (1 << 1)
+#define PC_RESUME_BIT    (1 << 2)
+#define PC_SEND_QUIT_BIT (1 << 3)
+
+#define SET_WAIT_BITS(bit) media_lib_event_group_set_bits(rtc->wait_event, bit)
+/* 等待事件位时使用有限超时 (3s), 不能无限等:
+ * 若 pc_send 阻塞在 esp_peer_send_video (send_pool 满) 或 pc_task 未能启动,
+ * MEDIA_LIB_MAX_LOCK_TIME 无限等待会让 stop_stream/pc_close 永久死锁 (设备卡死无日志).
+ * 超时后继续清理, 避免挂死. */
+#define WAIT_BITS_TIMEOUT_MS (3000)
+#define WAIT_FOR_BITS(bit)                                                          \
+    media_lib_event_group_wait_bits(rtc->wait_event, bit, WAIT_BITS_TIMEOUT_MS);    \
+    media_lib_event_group_clr_bits(rtc->wait_event, bit)
+
+typedef enum {
+    WEBRTC_PRE_SETTING_MASK_AUDIO_BITRATE = (1 << 0),
+    WEBRTC_PRE_SETTING_MASK_VIDEO_BITRATE = (1 << 1),
+    WEBRTC_PRE_SETTING_MASK_ALL           = 0xFF,
+} webrtc_pre_setting_mask_t;
+
+typedef struct {
+    uint32_t audio_bitrate;
+    uint32_t video_bitrate;
+    uint16_t preset_mask;
+} webrtc_pre_setting_t;
+
+typedef struct {
+    esp_webrtc_cfg_t             rtc_cfg;
+    esp_peer_handle_t            pc;
+    esp_peer_signaling_handle_t  signaling;
+    esp_peer_state_t             peer_state;
+    bool                         running;
+    bool                         pause;
+    media_lib_event_grp_handle_t wait_event;
+    esp_webrtc_event_handler_t   event_handler;
+    esp_peer_role_t              ice_role;
+    void                        *ctx;
+    // These field will change to esp_media_stream in the near feature
+
+    esp_timer_handle_t            send_timer;
+    bool                          send_going;
+    esp_webrtc_media_provider_t   media_provider;
+    esp_capture_sink_handle_t     capture_path;
+    esp_codec_dev_handle_t        play_handle;
+    esp_peer_audio_stream_info_t  recv_aud_info;
+    esp_peer_video_stream_info_t  recv_vid_info;
+    bool                          pending_connect;
+    esp_peer_signaling_ice_info_t ice_info;
+    bool                          ice_info_loaded;
+    bool                          signaling_connected;
+    bool                          no_auto_capture;
+    webrtc_pre_setting_t          pre_setting;
+
+    uint8_t *aud_fifo;
+    uint32_t aud_fifo_size;
+    // For debug only
+    uint32_t vid_send_pts;
+    uint32_t aud_send_pts;
+    uint32_t aud_recv_pts;
+    uint32_t vid_send_size;
+    uint32_t aud_send_size;
+    uint32_t aud_recv_size;
+    uint32_t vid_recv_size;
+    uint8_t  aud_send_num;
+    uint8_t  vid_send_num;
+    uint8_t  aud_recv_num;
+    uint8_t  vid_recv_num;
+    uint32_t vid_send_block;   /* esp_peer_send_video 返回 WOULD_BLOCK (send_pool 满, 丢帧) 次数 */
+    uint32_t vid_send_fail;    /* 其他发送错误次数 */
+    uint64_t vid_send_time_us; /* esp_peer_send_video 累计耗时 (诊断: 发送是否变慢) */
+    uint32_t vid_send_times;   /* 计时次数 */
+} webrtc_t;
+
+static const char *TAG = "webrtc";
+
+bool webrtc_tracing = false;
+
+/* 最近一次取到的视频帧是否为 IDR (Annex B NAL type 5), 供快速出图判断首帧可解码 */
+static bool s_last_sent_idr = false;
+
+
+
+static void _media_send(void *ctx)
+{
+    webrtc_t *rtc = (webrtc_t *)ctx;
+    if (rtc->rtc_cfg.peer_cfg.audio_info.codec && rtc->capture_path) {
+        esp_capture_stream_frame_t audio_frame = {
+            .stream_type = ESP_CAPTURE_STREAM_TYPE_AUDIO,
+        };
+        // Get and send all audio frame without wait
+        while (esp_capture_sink_acquire_frame(rtc->capture_path, &audio_frame, true) == ESP_CAPTURE_ERR_OK) {
+            /* B 方案: pc_send 常驻 (未连接时 pc 未建立), 仅连接后发送 */
+            if (rtc->pc && rtc->peer_state == ESP_PEER_STATE_CONNECTED) {
+                esp_peer_audio_frame_t audio_send_frame = {
+                    .pts = audio_frame.pts,
+                    .data = audio_frame.data,
+                    .size = audio_frame.size,
+                };
+                esp_peer_send_audio(rtc->pc, &audio_send_frame);
+                rtc->aud_send_pts = audio_frame.pts;
+                rtc->aud_send_num++;
+                rtc->aud_send_size += audio_frame.size;
+            }
+            esp_capture_sink_release_frame(rtc->capture_path, &audio_frame);
+            if (webrtc_tracing) {
+                printf("A\n");
+            }
+        }
+    }
+    if (rtc->rtc_cfg.peer_cfg.video_info.codec) {
+        /* B 方案: 从 V4L2 M2M 编码器取一帧 H.264 (阻塞等硬件编码, ~40ms@25fps).
+         * 同步单帧: 取帧 -> on_video_send -> 发送 -> 归还 buffer. */
+        uint8_t *m2m_data = NULL;
+        int m2m_size = 0;
+        uint32_t m2m_pts = 0;
+        if (v4l2_m2m_get_frame(&m2m_data, &m2m_size, &m2m_pts) == 0) {
+            /* 检测 H.264 帧是否为 IDR (Annex B: 00 00 01 / 00 00 00 01 后 NAL type 5) */
+            s_last_sent_idr = false;
+            if (m2m_size >= 5 && m2m_data != NULL) {
+                const uint8_t *d = (const uint8_t *)m2m_data;
+                int off = 0;
+                if (d[0] == 0 && d[1] == 0 && d[2] == 1) off = 3;
+                else if (d[0] == 0 && d[1] == 0 && d[2] == 0 && d[3] == 1) off = 4;
+                if (off > 0 && (d[off] & 0x1F) == 5) s_last_sent_idr = true;
+            }
+            esp_peer_video_frame_t video_send_frame = {
+                .pts = m2m_pts,
+                .data = m2m_data,
+                .size = m2m_size,
+            };
+            // Call the video send callback if provided (for SPS/PPS collection)
+            bool should_send = true;
+            if (rtc->rtc_cfg.peer_cfg.on_video_send) {
+                int ret2 = rtc->rtc_cfg.peer_cfg.on_video_send(&video_send_frame, rtc->rtc_cfg.peer_cfg.ctx);
+                if (ret2 != ESP_CAPTURE_ERR_OK) {
+                    should_send = false;
+                }
+            }
+            /* 未连接时不发送 (仅保持编码器运行; on_video_send 仍被调用用于 SPS/PPS 采集).
+             * ⚠️ 连接瞬间 send_video 会阻塞 2.8~5s (esp_peer agent 收尾期) —— 首帧延迟
+             * 由页面宽限期兜底 (连接后 10s 内不判定降级); 不能在设备端延迟首帧
+             * (实测浏览器 1.6s 无数据即判死连接 -> 断开 -> agent 处理残留 STUN 崩溃). */
+            if (should_send && rtc->peer_state == ESP_PEER_STATE_CONNECTED) {
+                int64_t t0 = esp_timer_get_time();
+                int sret = esp_peer_send_video(rtc->pc, &video_send_frame);
+                rtc->vid_send_time_us += (uint64_t)(esp_timer_get_time() - t0);
+                rtc->vid_send_times++;
+                if (sret == ESP_PEER_ERR_WOULD_BLOCK) {
+                    /* send_pool 满 (网络发送 < 编码速度, 积压): 官方注释要求 sleep 后重试.
+                     * 等 5ms 重试一次, 仍满则丢帧计数 (此前代码忽略返回值直接丢帧!). */
+                    rtc->vid_send_block++;
+                    media_lib_thread_sleep(5);
+                    sret = esp_peer_send_video(rtc->pc, &video_send_frame);
+                    if (sret == ESP_PEER_ERR_WOULD_BLOCK) {
+                        rtc->vid_send_block++;
+                    } else if (sret != ESP_PEER_ERR_NONE) {
+                        rtc->vid_send_fail++;
+                    }
+                } else if (sret != ESP_PEER_ERR_NONE) {
+                    rtc->vid_send_fail++;
+                }
+            }
+            v4l2_m2m_put_frame();
+            rtc->vid_send_pts = m2m_pts;
+            rtc->vid_send_num++;
+            rtc->vid_send_size += m2m_size;
+            if (webrtc_tracing) {
+                printf("V\n");
+            }
+        }
+    }
+}
+
+void media_send_task(void *arg)
+{
+    webrtc_t *rtc = (webrtc_t *)arg;
+    ESP_LOGI(TAG, "media_send_task enter send_going=%d", rtc->send_going);
+    uint32_t win_num = 0, win_size = 0, win_block = 0, win_fail = 0;
+    uint64_t win_send_time = 0;
+    uint32_t win_send_times = 0;
+    uint32_t win_start = esp_log_timestamp();
+    uint32_t loop_cnt = 0;
+    bool first_sent = false;
+    while (rtc->send_going) {
+        loop_cnt++;
+        if (loop_cnt <= 5 || (loop_cnt % 200) == 0) {
+            /* 心跳计数 (约2s一条), 降为 DEBUG 避免刷屏 */
+            ESP_LOGD(TAG, "send loop #%u", (unsigned)loop_cnt);
+        }
+        _media_send(arg);
+        /* 首个 IDR 成功发送后恢复编码器常规 GOP/QP (首帧可解码才关快速出图) */
+        if (!first_sent && rtc->vid_send_num > 0 && rtc->vid_send_fail == 0 && s_last_sent_idr) {
+            first_sent = true;
+            v4l2_m2m_fast_start(false);
+        }
+        /* 帧由 v4l2_m2m 内部喂帧任务按摄像头节奏提供, 发送端只负责取帧+发送.
+         * ⚠️ 固定 10ms 节拍: "立即发送"实测连接瞬间 send 阻塞 2.8s (agent 收尾期
+         * send_pool 积压) -> 首几秒无帧 -> 页面降级重连循环. 10ms 节拍连接全程稳定.
+         * ⚠️ tick 100Hz: vTaskDelay(ms/tick) 整数除法, sleep(2)=0 tick=忙循环, 必须 >=10ms!
+         * ⚠️ send_pool 满丢帧 (参考链断) -> 立即强制 IDR, 撕裂/果冻窗口 0.6s -> 40ms.
+         *    君正思路: 宁可降质量不断链; 我们无 Pskip 控件, 用快速 IDR 等效恢复. */
+        {
+            static uint32_t s_last_block = 0;
+            static uint32_t s_last_force = 0;
+            if (rtc->vid_send_block > s_last_block) {
+                uint32_t now_t = esp_log_timestamp();
+                if (now_t - s_last_force > 1000) {   /* 限频 1s */
+                    s_last_force = now_t;
+                    extern void v4l2_m2m_force_keyframe(void);
+                    v4l2_m2m_force_keyframe();
+                    ESP_LOGI(TAG, "send_pool block detected (block=%u), force IDR", rtc->vid_send_block);
+                }
+            }
+            s_last_block = rtc->vid_send_block;
+        }
+        media_lib_thread_sleep(10);
+        /* 5s 窗口统计: 实测编码/发送 fps, 帧大小, send_pool 满丢帧数 */
+        win_num += rtc->vid_send_num;
+        win_size += rtc->vid_send_size;
+        win_block += rtc->vid_send_block;
+        win_fail += rtc->vid_send_fail;
+        win_send_time += rtc->vid_send_time_us;
+        win_send_times += rtc->vid_send_times;
+        rtc->vid_send_num = 0;
+        rtc->vid_send_size = 0;
+        rtc->vid_send_block = 0;
+        rtc->vid_send_fail = 0;
+        rtc->vid_send_time_us = 0;
+        rtc->vid_send_times = 0;
+        uint32_t now = esp_log_timestamp();
+        if (now - win_start >= 5000) {
+            uint32_t dt = now - win_start;
+            /* 5s 统计降为 DEBUG (正常观看无需刷屏) */
+            ESP_LOGD(TAG, "VID fps=%.1f num=%u size=%uB avg=%uB block=%u fail=%u snd=%.0fus/n",
+                     (float)win_num * 1000.0f / (float)dt, win_num, win_size,
+                     win_num ? win_size / win_num : 0, win_block, win_fail,
+                     win_send_times ? (double)win_send_time / (double)win_send_times : 0.0);
+            win_start = now;
+            win_num = win_size = win_block = win_fail = 0;
+            win_send_time = 0;
+            win_send_times = 0;
+        }
+    }
+    /* 任务退出: 关闭快速出图 (恢复常规 GOP/QP, 避免常驻每帧 IDR) */
+    v4l2_m2m_fast_start(false);
+    SET_WAIT_BITS(PC_SEND_QUIT_BIT);
+    media_lib_thread_destroy(NULL);
+}
+
+static int start_stream(webrtc_t *rtc)
+{
+    /* 已在 esp_webrtc_start 预热启动 -> 防重复创建 pc_send 任务 */
+    if (rtc->send_going) {
+        return ESP_PEER_ERR_NONE;
+    }
+    /* B 方案: 编码器由 v4l2_m2m 常驻管理 (webrtc_app 在 esp_webrtc_start 前启动),
+     * 连接时只需启动发送任务 (编码器不随连接启停, 避免参考链断裂绿屏).
+     * ⚠️ esp_capture_start 移到了 pc_start (sink setup 之后): 本函数会被
+     * esp_webrtc_start 预热调用, 若在此 start -> capture->started=true ->
+     * 后续 esp_capture_sink_setup 返回 INVALID_STATE (-7) -> 麦克风无声 (实测). */
+    media_lib_thread_handle_t handle = NULL;
+    rtc->send_going = true;
+    /* 快速出图: 创建发送任务前同步开启每帧小 IDR (覆盖 esp_peer 首次 send 被
+     * agent 收尾期阻塞的窗口), 保证阻塞解除后发出的第一帧即可解码出图 */
+    v4l2_m2m_fast_start(true);
+    int ret = media_lib_thread_create_from_scheduler(&handle, "pc_send", media_send_task, rtc);
+    if (ret != 0) {
+        rtc->send_going = false;
+        ESP_LOGE(TAG, "Fail to create pc_send ret:%d", ret);
+    }
+    ESP_LOGI(TAG, "start_stream: pc_send create ret=%d handle=%p", ret, handle);
+    return ret;
+}
+
+static int stop_stream(webrtc_t *rtc)
+{
+    if (rtc->send_going) {
+        rtc->send_going = false;
+        WAIT_FOR_BITS(PC_SEND_QUIT_BIT);
+    }
+    /* B 方案: 视频编码器常驻 (v4l2_m2m), 断开不重启, 避免反复 stop/start 累积状态;
+     * 音频 sink 停止采集 (重连 pc_start 时重新 setup + enable). */
+    if (rtc->capture_path) {
+        esp_capture_sink_enable(rtc->capture_path, ESP_CAPTURE_RUN_MODE_DISABLE);
+    }
+    av_render_reset(rtc->play_handle);
+    return 0;
+}
+
+static void pc_notify_app(webrtc_t *rtc, esp_webrtc_event_type_t event_type)
+{
+    esp_webrtc_event_t event = {
+        .type = event_type,
+    };
+    if (rtc->event_handler) {
+        rtc->event_handler(&event, rtc->ctx);
+    }
+}
+
+static int pc_on_state(esp_peer_state_t state, void *ctx)
+{
+    webrtc_t *rtc = (webrtc_t *)ctx;
+    ESP_LOGI(TAG, "PeerConnectionState: %d", state);
+    if (state != ESP_PEER_STATE_DATA_CHANNEL_OPENED &&
+        state != ESP_PEER_STATE_DATA_CHANNEL_CLOSED &&
+        state != ESP_PEER_STATE_DATA_CHANNEL_CONNECTED &&
+        state != ESP_PEER_STATE_DATA_CHANNEL_DISCONNECTED) {
+        rtc->peer_state = state;
+    }
+    if (state == ESP_PEER_STATE_CANDIDATE_GATHERING) {
+        pc_notify_app(rtc, ESP_WEBRTC_EVENT_CONNECTING);
+    } else if (state == ESP_PEER_STATE_CONNECTED) {
+        /* 有观看者: 编码器满速 + 清空积压帧 (空闲降频期间队列可能积压僵尸帧) */
+        v4l2_m2m_set_active(true);
+        start_stream(rtc);
+        /* 注意: 不要在此处调用 esp_gmf_video_enc_set_force_idr —— 编码器运行中强制 IDR
+         * 会破坏编码器状态, 导致帧损坏 -> 浏览器绿屏/旧帧/马赛克 (实测解码率 52%->99.6%). */
+        pc_notify_app(rtc, ESP_WEBRTC_EVENT_CONNECTED);
+    } else if (state == ESP_PEER_STATE_PAIRED) {
+        pc_notify_app(rtc, ESP_WEBRTC_EVENT_PAIRED);
+    } else if (state == ESP_PEER_STATE_DISCONNECTED) {
+        /* 断开: 无观看者 -> 编码器降频省电, 通知上层 */
+        v4l2_m2m_set_active(false);
+        pc_notify_app(rtc, ESP_WEBRTC_EVENT_DISCONNECTED);
+    } else if (state == ESP_PEER_STATE_CONNECT_FAILED) {
+        // Run in mainloop task
+        pc_notify_app(rtc, ESP_WEBRTC_EVENT_CONNECT_FAILED);
+    } else if (state == ESP_PEER_STATE_DATA_CHANNEL_CONNECTED) {
+        pc_notify_app(rtc, ESP_WEBRTC_EVENT_DATA_CHANNEL_CONNECTED);
+    } else if (state == ESP_PEER_STATE_DATA_CHANNEL_DISCONNECTED) {
+        pc_notify_app(rtc, ESP_WEBRTC_EVENT_DATA_CHANNEL_DISCONNECTED);
+    } else if (state == ESP_PEER_STATE_DATA_CHANNEL_OPENED) {
+        pc_notify_app(rtc, ESP_WEBRTC_EVENT_DATA_CHANNEL_OPENED);
+    } else if (state == ESP_PEER_STATE_DATA_CHANNEL_CLOSED) {
+        pc_notify_app(rtc, ESP_WEBRTC_EVENT_DATA_CHANNEL_CLOSED);
+    }
+    return 0;
+}
+
+static int pc_on_msg(esp_peer_msg_t *info, void *ctx)
+{
+    webrtc_t *rtc = (webrtc_t *)ctx;
+    /* SDP 很长且仅建连时打印一次, 降为 DEBUG */
+    ESP_LOGD(TAG, "Send client sdp: %s\n", info->data);
+    return esp_peer_signaling_send_msg(rtc->signaling, (esp_peer_signaling_msg_t *)info);
+}
+
+static void pc_task(void *arg)
+{
+    webrtc_t *rtc = (webrtc_t *)arg;
+    ESP_LOGI(TAG, "peer_connection_task started");
+    while (rtc->running) {
+        if (rtc->pause) {
+            SET_WAIT_BITS(PC_PAUSED_BIT);
+            WAIT_FOR_BITS(PC_RESUME_BIT);
+            continue;
+        }
+        esp_peer_main_loop(rtc->pc);
+        media_lib_thread_sleep(10);
+    }
+    SET_WAIT_BITS(PC_EXIT_BIT);
+    media_lib_thread_destroy(NULL);
+}
+
+static av_render_video_codec_t get_video_dec_codec(esp_peer_video_codec_t codec)
+{
+    switch (codec) {
+        case ESP_PEER_VIDEO_CODEC_H264:
+            return AV_RENDER_VIDEO_CODEC_H264;
+        case ESP_PEER_VIDEO_CODEC_MJPEG:
+            return AV_RENDER_VIDEO_CODEC_MJPEG;
+        default:
+            return AV_RENDER_VIDEO_CODEC_NONE;
+    }
+}
+static void convert_dec_vid_info(esp_peer_video_stream_info_t *info, av_render_video_info_t *dec_info)
+{
+    dec_info->codec = get_video_dec_codec(info->codec);
+    dec_info->width = info->width;
+    dec_info->height = info->height;
+    dec_info->fps = info->fps;
+}
+
+static int pc_on_video_info(esp_peer_video_stream_info_t *info, void *ctx)
+{
+    webrtc_t *rtc = (webrtc_t *)ctx;
+    av_render_video_info_t video_info = {};
+    convert_dec_vid_info(info, &video_info);
+    av_render_add_video_stream(rtc->play_handle, &video_info);
+    rtc->recv_vid_info.codec = info->codec;
+    return 0;
+}
+
+static av_render_audio_codec_t get_dec_codec(esp_peer_audio_codec_t codec)
+{
+    switch (codec) {
+        case ESP_PEER_AUDIO_CODEC_G711A:
+            return AV_RENDER_AUDIO_CODEC_G711A;
+        case ESP_PEER_AUDIO_CODEC_G711U:
+            return AV_RENDER_AUDIO_CODEC_G711U;
+        case ESP_PEER_AUDIO_CODEC_OPUS:
+            return AV_RENDER_AUDIO_CODEC_OPUS;
+        default:
+            return AV_RENDER_AUDIO_CODEC_NONE;
+    }
+}
+static void convert_dec_aud_info(esp_peer_audio_stream_info_t *info, av_render_audio_info_t *dec_info)
+{
+    dec_info->codec = get_dec_codec(info->codec);
+    if (info->codec == ESP_PEER_AUDIO_CODEC_G711A || info->codec == ESP_PEER_AUDIO_CODEC_G711U) {
+        dec_info->sample_rate = 8000;
+        dec_info->channel = 1;
+    } else {
+        dec_info->sample_rate = info->sample_rate;
+        dec_info->channel = info->channel;
+    }
+    dec_info->bits_per_sample = 16;
+}
+
+static int pc_on_audio_info(esp_peer_audio_stream_info_t *info, void *ctx)
+{
+    webrtc_t *rtc = (webrtc_t *)ctx;
+    rtc->recv_aud_info = *info;
+    av_render_audio_info_t audio_info = {};
+    convert_dec_aud_info(info, &audio_info);
+    printf("Add audio codec %d sample_rate %d\n", audio_info.codec, (int)audio_info.sample_rate);
+    av_render_add_audio_stream(rtc->play_handle, &audio_info);
+    rtc->recv_aud_info.codec = info->codec;
+    return 0;
+}
+
+static int pc_on_audio_data(esp_peer_audio_frame_t *info, void *ctx)
+{
+    webrtc_t *rtc = (webrtc_t *)ctx;
+    if (rtc->running == false || rtc->recv_aud_info.codec == ESP_PEER_AUDIO_CODEC_NONE) {
+        return 0;
+    }
+    rtc->aud_recv_pts = info->pts;
+    rtc->aud_recv_num++;
+    rtc->aud_recv_size += info->size;
+    av_render_audio_data_t audio_data = {
+        .pts = info->pts,
+        .data = info->data,
+        .size = info->size,
+    };
+    av_render_add_audio_data(rtc->play_handle, &audio_data);
+    return 0;
+}
+
+static int pc_on_video_data(esp_peer_video_frame_t *info, void *ctx)
+{
+    webrtc_t *rtc = (webrtc_t *)ctx;
+    if (rtc->running == false) {
+        return 0;
+    }
+    rtc->vid_recv_num++;
+    rtc->vid_recv_size += info->size;
+    av_render_video_data_t video_data = {
+        .pts = info->pts,
+        .data = info->data,
+        .size = info->size,
+    };
+    av_render_add_video_data(rtc->play_handle, &video_data);
+    return 0;
+}
+
+static int pc_on_data(esp_peer_data_frame_t *frame, void *ctx)
+{
+    webrtc_t *rtc = (webrtc_t *)ctx;
+    // Notify custom data over data channel
+    if (rtc->rtc_cfg.peer_cfg.video_over_data_channel == false) {
+        if (rtc->rtc_cfg.peer_cfg.on_data) {
+            rtc->rtc_cfg.peer_cfg.on_data(frame, rtc->rtc_cfg.peer_cfg.ctx);
+        }
+        if (rtc->rtc_cfg.peer_cfg.on_custom_data) {
+            rtc->rtc_cfg.peer_cfg.on_custom_data(ESP_WEBRTC_CUSTOM_DATA_VIA_DATA_CHANNEL,
+                                                 frame->data, frame->size, rtc->rtc_cfg.peer_cfg.ctx);
+        }
+        return 0;
+    }
+    rtc->vid_recv_num++;
+    rtc->vid_recv_size += frame->size;
+    // Treat received data as video data
+    if (rtc->recv_vid_info.codec == ESP_PEER_VIDEO_CODEC_NONE) {
+        rtc->recv_vid_info.codec = rtc->rtc_cfg.peer_cfg.video_info.codec;
+        av_render_video_info_t video_info = {};
+        convert_dec_vid_info(&rtc->recv_vid_info, &video_info);
+        av_render_add_video_stream(rtc->play_handle, &video_info);
+    }
+    av_render_video_data_t video_data = {
+        .data = frame->data,
+        .size = frame->size,
+    };
+    av_render_add_video_data(rtc->play_handle, &video_data);
+    return 0;
+}
+
+static void free_server_cfg(webrtc_t *rtc)
+{
+    if (rtc->rtc_cfg.peer_cfg.server_lists == NULL) {
+        return;
+    }
+    esp_peer_ice_server_cfg_t *server_cfg = rtc->rtc_cfg.peer_cfg.server_lists;
+    for (int i = 0; i < rtc->rtc_cfg.peer_cfg.server_num; i++) {
+        SAFE_FREE(server_cfg[i].stun_url);
+        SAFE_FREE(server_cfg[i].user);
+        SAFE_FREE(server_cfg[i].psw);
+    }
+    SAFE_FREE(rtc->rtc_cfg.peer_cfg.server_lists);
+    rtc->rtc_cfg.peer_cfg.server_num = 0;
+}
+
+static int malloc_server_cfg(webrtc_t *rtc, esp_peer_ice_server_cfg_t *cfg, int server_num)
+{
+    if (server_num == 0) {
+        return ESP_PEER_ERR_NONE;
+    }
+    if (rtc->rtc_cfg.peer_cfg.server_num) {
+        ESP_LOGE(TAG, "Already have server config");
+        return ESP_PEER_ERR_WRONG_STATE;
+    }
+    rtc->rtc_cfg.peer_cfg.server_lists = calloc(1, server_num * sizeof(esp_peer_ice_server_cfg_t));
+    if (rtc->rtc_cfg.peer_cfg.server_lists == NULL) {
+        return ESP_PEER_ERR_NO_MEM;
+    }
+    rtc->rtc_cfg.peer_cfg.server_num = server_num;
+    esp_peer_ice_server_cfg_t *dst = rtc->rtc_cfg.peer_cfg.server_lists;
+    int ret = ESP_PEER_ERR_NONE;
+    for (int i = 0; i < server_num; i++) {
+        GOTO_LABEL_ON_NULL(_exit, cfg[i].stun_url, ESP_PEER_ERR_INVALID_ARG);
+        dst[i].stun_url = strdup(cfg[i].stun_url);
+        GOTO_LABEL_ON_NULL(_exit, dst[i].stun_url, ESP_PEER_ERR_NO_MEM);
+        if (cfg[i].user) {
+            dst[i].user = strdup(cfg[i].user);
+            GOTO_LABEL_ON_NULL(_exit, dst[i].user, ESP_PEER_ERR_NO_MEM);
+        }
+        if (cfg[i].psw) {
+            dst[i].psw = strdup(cfg[i].psw);
+            GOTO_LABEL_ON_NULL(_exit, dst[i].psw, ESP_PEER_ERR_NO_MEM);
+        }
+    }
+    return ret;
+_exit:
+    free_server_cfg(rtc);
+    return ESP_PEER_ERR_INVALID_ARG;
+}
+
+/* B 方案: 视频码率直写 V4L2 M2M 编码器 (见 pc_apply_capture_pre_setting), 无 esp_capture 码率映射 */
+
+static int pc_close(webrtc_t *rtc)
+{
+    if (rtc->pc) {
+        esp_peer_disconnect(rtc->pc);
+        bool still_running = rtc->running;
+        // Wait for PC task quit
+        if (rtc->pause) {
+            rtc->pause = false;
+            SET_WAIT_BITS(PC_RESUME_BIT);
+        }
+        rtc->running = false;
+        if (still_running) {
+            WAIT_FOR_BITS(PC_EXIT_BIT);
+        }
+        esp_peer_close(rtc->pc);
+        rtc->pc = NULL;
+    }
+    if (rtc->wait_event) {
+        media_lib_event_group_destroy(rtc->wait_event);
+        rtc->wait_event = NULL;
+    }
+    return ESP_PEER_ERR_NONE;
+}
+
+static int pc_on_channel_open(esp_peer_data_channel_info_t *ch, void *ctx)
+{
+    webrtc_t *rtc = (webrtc_t *)ctx;
+    if (rtc->rtc_cfg.peer_cfg.on_channel_open) {
+        return rtc->rtc_cfg.peer_cfg.on_channel_open(ch, rtc->ctx);
+    }
+    return 0;
+}
+
+static int pc_on_channel_close(esp_peer_data_channel_info_t *ch, void *ctx)
+{
+    webrtc_t *rtc = (webrtc_t *)ctx;
+    if (rtc->rtc_cfg.peer_cfg.on_channel_close) {
+        return rtc->rtc_cfg.peer_cfg.on_channel_close(ch, rtc->ctx);
+    }
+    return 0;
+}
+
+static int pc_apply_capture_pre_setting(webrtc_t *rtc, uint16_t set_mask)
+{
+    int ret = ESP_PEER_ERR_NONE;
+    /* B 方案: 视频码率直接设置到 V4L2 M2M 编码器 (VIDIOC_S_EXT_CTRLS) */
+    if (rtc->pre_setting.preset_mask & (set_mask & WEBRTC_PRE_SETTING_MASK_VIDEO_BITRATE)) {
+        if (v4l2_m2m_set_bitrate((int)rtc->pre_setting.video_bitrate) != 0) {
+            ret |= ESP_PEER_ERR_FAIL;
+        }
+    }
+    return ret;
+}
+
+/* 音频 codec -> esp_capture sink 格式 (B 方案音频仍走 esp_capture 管道) */
+static esp_capture_format_id_t get_capture_audio_codec(esp_peer_audio_codec_t aud_codec)
+{
+    switch (aud_codec) {
+        default:
+            return ESP_CAPTURE_FMT_ID_NONE;
+        case ESP_PEER_AUDIO_CODEC_G711A:
+            return ESP_CAPTURE_FMT_ID_G711A;
+        case ESP_PEER_AUDIO_CODEC_G711U:
+            return ESP_CAPTURE_FMT_ID_G711U;
+        case ESP_PEER_AUDIO_CODEC_OPUS:
+            return ESP_CAPTURE_FMT_ID_OPUS;
+    }
+}
+
+/* B 方案: 编码器常驻. esp_webrtc_start 时启动 V4L2 M2M 编码流 (摄像头已由
+ * webrtc_app 的 media_sys 初始化), 并启动常驻 pc_send 任务 (取帧 + SPS/PPS 采集,
+ * 未连接不发送). 连接/断开不重启编码器 (避免参考链断裂绿屏). */
+static int pre_start_capture(webrtc_t *rtc)
+{
+    if (v4l2_m2m_start() != 0) {
+        ESP_LOGE(TAG, "Fail to start v4l2_m2m encoder");
+        return ESP_PEER_ERR_FAIL;
+    }
+    return start_stream(rtc);
+}
+
+static int pc_start(webrtc_t *rtc, esp_peer_ice_server_cfg_t *server_info, int server_num)
+{
+    if (rtc->pc) {
+        return esp_peer_update_ice_info(rtc->pc, rtc->ice_role, server_info, server_num);
+    }
+    esp_peer_cfg_t peer_cfg = {
+        .server_lists = server_info,
+        .server_num = server_num,
+        .ice_trans_policy = rtc->rtc_cfg.peer_cfg.ice_trans_policy,
+        .audio_dir = rtc->rtc_cfg.peer_cfg.audio_dir,
+        .video_dir = rtc->rtc_cfg.peer_cfg.video_dir,
+        .enable_data_channel = rtc->rtc_cfg.peer_cfg.enable_data_channel,
+        .manual_ch_create = rtc->rtc_cfg.peer_cfg.manual_ch_create,
+        .no_auto_reconnect = rtc->rtc_cfg.peer_cfg.no_auto_reconnect,
+        .extra_cfg = rtc->rtc_cfg.peer_cfg.extra_cfg,
+        .extra_size = rtc->rtc_cfg.peer_cfg.extra_size,
+        .on_state = pc_on_state,
+        .on_msg = pc_on_msg,
+        .on_video_info = pc_on_video_info,
+        .on_audio_info = pc_on_audio_info,
+        .on_video_data = pc_on_video_data,
+        .on_audio_data = pc_on_audio_data,
+        .on_channel_open = pc_on_channel_open,
+        .on_channel_close = pc_on_channel_close,
+        .on_data = pc_on_data,
+        .role = rtc->ice_role,
+        .ctx = rtc,
+    };
+    memcpy(&peer_cfg.audio_info, &rtc->rtc_cfg.peer_cfg.audio_info, sizeof(esp_peer_audio_stream_info_t));
+    if (rtc->rtc_cfg.peer_cfg.enable_data_channel == false || rtc->rtc_cfg.peer_cfg.video_over_data_channel == false) {
+        memcpy(&peer_cfg.video_info, &rtc->rtc_cfg.peer_cfg.video_info, sizeof(esp_peer_video_stream_info_t));
+    }
+    int ret = esp_peer_open(&peer_cfg, esp_peer_get_default_impl(), &rtc->pc);
+    if (ret != ESP_PEER_ERR_NONE) {
+        ESP_LOGE(TAG, "Fail to open peer ret %d", ret);
+        return ret;
+    }
+    media_lib_event_group_create(&rtc->wait_event);
+    if (rtc->wait_event == NULL) {
+        /* 清理已创建的 peer, 避免泄漏 */
+        esp_peer_close(rtc->pc);
+        rtc->pc = NULL;
+        return ESP_PEER_ERR_NO_MEM;
+    }
+    // Set running flag
+    rtc->running = true;
+    media_lib_thread_handle_t thread;
+    /* pc_task 必须创建成功: 否则 pc_close 等 PC_EXIT_BIT 会死锁 (running=true 但无人置位) */
+    if (media_lib_thread_create_from_scheduler(&thread, "pc_task", pc_task, rtc) != 0) {
+        ESP_LOGE(TAG, "Fail to create pc_task");
+        rtc->running = false;
+        esp_peer_close(rtc->pc);
+        rtc->pc = NULL;
+        media_lib_event_group_destroy(rtc->wait_event);
+        rtc->wait_event = NULL;
+        return ESP_PEER_ERR_NO_MEM;
+    }
+    rtc->play_handle = rtc->media_provider.player;
+    if (peer_cfg.audio_dir == ESP_PEER_MEDIA_DIR_RECV_ONLY) {
+        /* 接收音频: 无播放 */
+    } else if (peer_cfg.audio_dir == ESP_PEER_MEDIA_DIR_SEND_ONLY) {
+        rtc->play_handle = NULL;
+    }
+    /* B 方案: 视频编码由 v4l2_m2m 提供, 不创建 esp_capture 视频 sink;
+     * 音频仍走 esp_capture 管道 (capture 系统仅含音频源, 上层提供时创建音频 sink). */
+    ESP_LOGI(TAG, "pc_start: provider.capture=%p audio_codec=%d audio_dir=%d",
+             (void *)rtc->media_provider.capture, (int)peer_cfg.audio_info.codec,
+             (int)peer_cfg.audio_dir);
+    if (rtc->media_provider.capture && peer_cfg.audio_info.codec) {
+        esp_capture_sink_cfg_t sink_cfg = {
+            .audio_info = {
+                .format_id = get_capture_audio_codec(peer_cfg.audio_info.codec),
+                .sample_rate = peer_cfg.audio_info.sample_rate ? peer_cfg.audio_info.sample_rate : 8000,
+                .channel = peer_cfg.audio_info.channel ? peer_cfg.audio_info.channel : 1,
+                .bits_per_sample = 16,
+            },
+            .video_info = { .format_id = ESP_CAPTURE_FMT_ID_NONE },
+        };
+        if (peer_cfg.audio_dir == ESP_PEER_MEDIA_DIR_RECV_ONLY) {
+            sink_cfg.audio_info.format_id = ESP_CAPTURE_FMT_ID_NONE;
+        }
+        esp_capture_err_t setup_ret = esp_capture_sink_setup(rtc->media_provider.capture, 0, &sink_cfg, &rtc->capture_path);
+        ESP_LOGI(TAG, "sink setup ret=%d path=%p fmt=%d", (int)setup_ret, (void *)rtc->capture_path,
+                 (int)sink_cfg.audio_info.format_id);
+        if (rtc->capture_path) {
+            esp_capture_err_t en_ret = esp_capture_sink_enable(rtc->capture_path, ESP_CAPTURE_RUN_MODE_ALWAYS);
+            ESP_LOGI(TAG, "Audio capture sink enabled (codec=%d %dHz ch=%d, enable ret=%d)",
+                     (int)sink_cfg.audio_info.format_id,
+                     (int)sink_cfg.audio_info.sample_rate,
+                     (int)sink_cfg.audio_info.channel, (int)en_ret);
+        }
+        /* ⚠️ esp_capture_start 必须在 sink setup 之后 (setup 时 started 必须为 false,
+         * 否则 INVALID_STATE -7). 放这里只随连接执行 (esp_webrtc_start 预热路径
+         * 不经过 pc_start). 重复调用返回 Already started 无害. */
+        esp_capture_start(rtc->media_provider.capture);
+    }
+    return ret;
+}
+
+static int start_peer_connection(webrtc_t *rtc, esp_peer_signaling_ice_info_t *info)
+{
+    rtc->ice_role = info->is_initiator ? ESP_PEER_ROLE_CONTROLLING : ESP_PEER_ROLE_CONTROLLED;
+    int ret;
+    if (info->server_info.stun_url) {
+        ret = pc_start(rtc, &info->server_info, 1);
+    } else {
+        ret = pc_start(rtc, rtc->rtc_cfg.peer_cfg.server_lists, rtc->rtc_cfg.peer_cfg.server_num);
+    }
+    return ret;
+}
+
+static int signal_ice_received(esp_peer_signaling_ice_info_t *info, void *ctx)
+{
+    webrtc_t *rtc = (webrtc_t *)ctx;
+    rtc->ice_info_loaded = true;
+    rtc->ice_info = *info;
+    if (rtc->pending_connect) {
+        ESP_LOGI(TAG, "Pending connection until user enable");
+        return ESP_PEER_ERR_NONE;
+    }
+    return start_peer_connection(rtc, info);
+}
+
+static int signal_connected(void *ctx)
+{
+    webrtc_t *rtc = (webrtc_t *)ctx;
+    rtc->signaling_connected = true;
+    if (rtc->rtc_cfg.peer_cfg.no_auto_reconnect && rtc->pending_connect) {
+        ESP_LOGI(TAG, "Signaling connected, pending for use not enable\n");
+        return 0;
+    }
+    if (rtc->pc) {
+        // Create offer so that fetch ice candidate
+        esp_peer_new_connection(rtc->pc);
+    }
+    return 0;
+}
+
+static int signal_new_msg(esp_peer_signaling_msg_t *msg, void *ctx)
+{
+    webrtc_t *rtc = (webrtc_t *)ctx;
+    if (msg->type == ESP_PEER_SIGNALING_MSG_BYE) {
+        ESP_LOGI(TAG, "Received BYE");
+        int ret = ESP_PEER_ERR_NONE;
+        if (rtc->running) {
+            // Wait for main loop paused
+            if (rtc->pause == false) {
+                rtc->pause = true;
+                WAIT_FOR_BITS(PC_PAUSED_BIT);
+            }
+            esp_peer_disconnect(rtc->pc);
+            rtc->recv_vid_info.codec = ESP_PEER_VIDEO_CODEC_NONE;
+            stop_stream(rtc);
+            if (rtc->rtc_cfg.peer_cfg.no_auto_reconnect == false) {
+                // Reconnect
+                ret = esp_peer_new_connection(rtc->pc);
+                if (rtc->pause) {
+                    // resume main loop
+                    rtc->pause = false;
+                    SET_WAIT_BITS(PC_RESUME_BIT);
+                }
+            }
+        }
+        return ret;
+    } else {
+        if (msg->type == ESP_PEER_SIGNALING_MSG_CUSTOMIZED) {
+            ESP_LOGI(TAG, "Received customized data");
+            if (rtc->rtc_cfg.peer_cfg.on_custom_data) {
+                return rtc->rtc_cfg.peer_cfg.on_custom_data(
+                    ESP_WEBRTC_CUSTOM_DATA_VIA_SIGNALING,
+                    msg->data,
+                    msg->size,
+                    rtc->rtc_cfg.peer_cfg.ctx);
+            }
+            return 0;
+        }
+        char *sdp = (char *)msg->data;
+        esp_peer_msg_t peer_msg = {
+            .type = msg->type,
+            .data = msg->data,
+            .size = msg->size,
+        };
+        if (STR_SAME(sdp, "candidate:")) {
+            peer_msg.type = ESP_PEER_MSG_TYPE_CANDIDATE;
+        }
+        return esp_peer_send_msg(rtc->pc, &peer_msg);
+    }
+}
+
+static int signal_closed(void *ctx)
+{
+    webrtc_t *rtc = (webrtc_t *)ctx;
+    rtc->signaling_connected = false;
+    // TODO disconnect if peer closed
+    esp_peer_disconnect(rtc->pc);
+    return 0;
+}
+
+int esp_webrtc_open(esp_webrtc_cfg_t *cfg, esp_webrtc_handle_t *handle)
+{
+    if (cfg == NULL || cfg->signaling_impl == NULL || cfg->peer_impl == NULL) {
+        return ESP_PEER_ERR_INVALID_ARG;
+    }
+    webrtc_t *rtc = (webrtc_t *)calloc(1, sizeof(webrtc_t));
+    if (rtc == NULL) {
+        return ESP_PEER_ERR_NO_MEM;
+    }
+    // TODO deep copy of other settings
+    rtc->rtc_cfg = *cfg;
+    rtc->rtc_cfg.peer_cfg.server_num = 0;
+    rtc->rtc_cfg.peer_cfg.server_lists = NULL;
+    malloc_server_cfg(rtc, cfg->peer_cfg.server_lists, cfg->peer_cfg.server_num);
+    if (cfg->peer_cfg.extra_cfg) {
+        void *peer_exta_cfg = calloc(1, cfg->peer_cfg.extra_size);
+        if (peer_exta_cfg) {
+            memcpy(peer_exta_cfg, cfg->peer_cfg.extra_cfg, cfg->peer_cfg.extra_size);
+        }
+        rtc->rtc_cfg.peer_cfg.extra_cfg = peer_exta_cfg;
+    }
+    if (cfg->signaling_cfg.extra_cfg) {
+        void *signaling_cfg = calloc(1, cfg->signaling_cfg.extra_size);
+        if (signaling_cfg) {
+            memcpy(signaling_cfg, cfg->signaling_cfg.extra_cfg, cfg->signaling_cfg.extra_size);
+        }
+        rtc->rtc_cfg.signaling_cfg.extra_cfg = signaling_cfg;
+    }
+    /* B 方案: 初始化 V4L2 M2M 编码器 (open /dev/video0 + /dev/video11 + 设 QP/GOP/码率).
+     * 摄像头须已由上层 esp_video_init (media_sys_buildup) 初始化, /dev/video0 已存在. */
+    if (v4l2_m2m_init() != 0) {
+        ESP_LOGE(TAG, "Fail to init v4l2_m2m encoder");
+        free_server_cfg(rtc);
+        SAFE_FREE(rtc->rtc_cfg.peer_cfg.extra_cfg);
+        SAFE_FREE(rtc->rtc_cfg.signaling_cfg.extra_cfg);
+        free(rtc);
+        return ESP_PEER_ERR_FAIL;
+    }
+    *handle = rtc;
+    return ESP_PEER_ERR_NONE;
+}
+
+int esp_webrtc_enable_peer_connection(esp_webrtc_handle_t handle, bool enable)
+{
+    if (handle == NULL) {
+        return ESP_PEER_ERR_INVALID_ARG;
+    }
+    webrtc_t *rtc = (webrtc_t *)handle;
+    rtc->pending_connect = !enable;
+    int ret = ESP_PEER_ERR_NONE;
+    if (rtc->pending_connect == false) {
+        if (rtc->pc == NULL) {
+            // Create peer connection firstly
+            if (rtc->ice_info_loaded == false) {
+                // Wait for ice info loaded
+                ESP_LOGE(TAG, "ICE info not fetched yet");
+                return 0;
+            } else {
+                ret = start_peer_connection(rtc, &rtc->ice_info);
+                if (ret != ESP_PEER_ERR_NONE) {
+                    return ret;
+                }
+            }
+        } else {
+            /* 防重复 join (浏览器自动重连会连发 join):
+             * 已连接/配对成功/协商中 -> 忽略 (避免协商叠加冲突).
+             * 注意: 失败/断开状态不在此处 pc_close 重建 —— esp_peer 任务等待回调,
+             * 直接在信令回调上下文 pc_close 会死锁 (卡死无日志). 交给下方
+             * esp_peer_new_connection 走 esp_peer 自身的重连路径. */
+            if (rtc->peer_state == ESP_PEER_STATE_CONNECTED ||
+                rtc->peer_state == ESP_PEER_STATE_PAIRED ||
+                (rtc->peer_state >= ESP_PEER_STATE_NEW_CONNECTION &&
+                 rtc->peer_state <= ESP_PEER_STATE_CONNECTING)) {
+                ESP_LOGI(TAG, "Already connected/negotiating, ignore duplicate enable");
+                return ESP_PEER_ERR_NONE;
+            }
+        }
+        // Signaling already connected
+        if (rtc->signaling_connected) {
+            /* ⚠️ 不要在此处提前 start_stream: 协商前启动编码器 -> 编码器在无 peer 时
+             * 产帧被丢弃 (media_send_task 不发送), CONNECTED 后发送的是 P 帧 (参考链已断,
+             * 首帧非 IDR) -> 浏览器解码失败绿屏 (实测设备重启后首次连接 greenPct 59%)。
+             * 编码器应在 CONNECTED (start_stream) 时启动, 保证首帧是 IDR。 */
+            ret = esp_peer_new_connection(rtc->pc);
+            // Let mainloop resume
+            if (rtc->pause) {
+                rtc->pause = false;
+                SET_WAIT_BITS(PC_RESUME_BIT);
+            }
+        }
+    } else {
+        // Close connection better than reconnect?
+        rtc->recv_vid_info.codec = ESP_PEER_VIDEO_CODEC_NONE;
+        stop_stream(rtc);
+        pc_close(rtc);
+    }
+    return ret;
+}
+
+int esp_webrtc_set_event_handler(esp_webrtc_handle_t handle, esp_webrtc_event_handler_t handler, void *ctx)
+{
+    if (handle == NULL || handler == NULL) {
+        return ESP_PEER_ERR_INVALID_ARG;
+    }
+    webrtc_t *rtc = (webrtc_t *)handle;
+    rtc->event_handler = handler;
+    rtc->ctx = ctx;
+    return ESP_PEER_ERR_NONE;
+}
+
+int esp_webrtc_set_media_provider(esp_webrtc_handle_t handle, esp_webrtc_media_provider_t *provider)
+{
+    if (handle == NULL || provider == NULL) {
+        return ESP_PEER_ERR_INVALID_ARG;
+    }
+    webrtc_t *rtc = (webrtc_t *)handle;
+    rtc->media_provider = *provider;
+    /* B 方案: 允许 capture==NULL (视频由 v4l2_m2m 提供, 无 esp_capture 管道) */
+    rtc->play_handle = provider->player;
+    return ESP_PEER_ERR_NONE;
+}
+
+int esp_webrtc_set_no_auto_capture(esp_webrtc_handle_t handle, bool no_auto_capture)
+{
+    if (handle == NULL) {
+        return ESP_PEER_ERR_INVALID_ARG;
+    }
+    webrtc_t *rtc = (webrtc_t *)handle;
+    rtc->no_auto_capture = no_auto_capture;
+    return ESP_PEER_ERR_NONE;
+}
+
+int esp_webrtc_set_audio_bitrate(esp_webrtc_handle_t rtc_handle, uint32_t bitrate)
+{
+    if (rtc_handle == NULL) {
+        return ESP_PEER_ERR_INVALID_ARG;
+    }
+    webrtc_t *rtc = (webrtc_t *)rtc_handle;
+    rtc->pre_setting.audio_bitrate = bitrate;
+    rtc->pre_setting.preset_mask |= WEBRTC_PRE_SETTING_MASK_AUDIO_BITRATE;
+    return pc_apply_capture_pre_setting(rtc, WEBRTC_PRE_SETTING_MASK_AUDIO_BITRATE);
+}
+
+int esp_webrtc_set_video_bitrate(esp_webrtc_handle_t rtc_handle, uint32_t bitrate)
+{
+    if (rtc_handle == NULL) {
+        return ESP_PEER_ERR_INVALID_ARG;
+    }
+    webrtc_t *rtc = (webrtc_t *)rtc_handle;
+    rtc->pre_setting.video_bitrate = bitrate;
+    rtc->pre_setting.preset_mask |= WEBRTC_PRE_SETTING_MASK_VIDEO_BITRATE;
+    return pc_apply_capture_pre_setting(rtc, WEBRTC_PRE_SETTING_MASK_VIDEO_BITRATE);
+}
+
+int esp_webrtc_start(esp_webrtc_handle_t handle)
+{
+    if (handle == NULL) {
+        return ESP_PEER_ERR_INVALID_ARG;
+    }
+    webrtc_t *rtc = (webrtc_t *)handle;
+    if (rtc->signaling) {
+        ESP_LOGW(TAG, "Already started");
+        return ESP_PEER_ERR_WRONG_STATE;
+    }
+
+    // Start signaling firstly
+    esp_peer_signaling_cfg_t sig_cfg = {
+        .signal_url = rtc->rtc_cfg.signaling_cfg.signal_url,
+        .extra_cfg = rtc->rtc_cfg.signaling_cfg.extra_cfg,
+        .extra_size = rtc->rtc_cfg.signaling_cfg.extra_size,
+        .on_ice_info = signal_ice_received,
+        .on_connected = signal_connected,
+        .on_msg = signal_new_msg,
+        .on_close = signal_closed,
+        .ctx = rtc
+    };
+    int ret = esp_peer_signaling_start(&sig_cfg, rtc->rtc_cfg.signaling_impl, &rtc->signaling);
+    if (ret != ESP_PEER_ERR_NONE) {
+        ESP_LOGE(TAG, "Fail to start signaling");
+        return ret;
+    }
+    /* 启动即编码 (常驻): capture sink + 编码器立即运行, 浏览器 join 播放时直接推送 */
+    ret = pre_start_capture(rtc);
+    return ret;
+}
+
+int esp_webrtc_send_custom_data(esp_webrtc_handle_t handle, esp_webrtc_custom_data_via_t via, uint8_t *data, int size)
+{
+    if (handle == NULL) {
+        return ESP_PEER_ERR_INVALID_ARG;
+    }
+    webrtc_t *rtc = (webrtc_t *)handle;
+    if (via == ESP_WEBRTC_CUSTOM_DATA_VIA_SIGNALING) {
+        esp_peer_signaling_msg_t msg = {
+            .type = ESP_PEER_SIGNALING_MSG_CUSTOMIZED,
+            .data = data,
+            .size = size,
+        };
+        return esp_peer_signaling_send_msg(rtc->signaling, &msg);
+    }
+    if (via == ESP_WEBRTC_CUSTOM_DATA_VIA_DATA_CHANNEL) {
+        esp_peer_data_frame_t data_frame = {
+            .type = ESP_PEER_DATA_CHANNEL_STRING,
+            .data = data,
+            .size = size,
+        };
+        return esp_peer_send_data(rtc->pc, &data_frame);
+    }
+    return ESP_PEER_ERR_INVALID_ARG;
+}
+
+int esp_webrtc_get_peer_connection(esp_webrtc_handle_t handle, esp_peer_handle_t *peer_handle)
+{
+    if (handle == NULL) {
+        return ESP_PEER_ERR_INVALID_ARG;
+    }
+    webrtc_t *rtc = (webrtc_t *)handle;
+    if (rtc->pc == NULL) {
+        return ESP_PEER_ERR_WRONG_STATE;
+    }
+    *peer_handle = rtc->pc;
+    return ESP_PEER_ERR_NONE;
+}
+
+int esp_webrtc_restart(esp_webrtc_handle_t handle)
+{
+    if (handle == NULL) {
+        return ESP_PEER_ERR_INVALID_ARG;
+    }
+    // TODO add restart code, send bye to signaling server
+    return ESP_PEER_ERR_NONE;
+}
+
+int esp_webrtc_query(esp_webrtc_handle_t handle)
+{
+    if (handle == NULL) {
+        return ESP_PEER_ERR_INVALID_ARG;
+    }
+    webrtc_t *rtc = (webrtc_t *)handle;
+    if (rtc->peer_state != ESP_PEER_STATE_CONNECTED) {
+        return ESP_PEER_ERR_WRONG_STATE;
+    }
+    if (rtc->vid_send_num == 0) {
+        // Audio only case
+        ESP_LOGI(TAG, "Send A:%d [%d:%d] Recv A:%d [%d:%d]",
+                (int)rtc->aud_send_pts, (int)rtc->aud_send_num, (int)rtc->aud_send_size,
+                (int)rtc->aud_recv_pts, (int)rtc->aud_recv_num, (int)rtc->aud_recv_size);
+    } else {
+        ESP_LOGI(TAG, "Send A:%d [%d:%d] V:%d [%d:%d] Recv A:%d [%d:%d] Recv V:[%d:%d]",
+                (int)rtc->aud_send_pts, (int)rtc->aud_send_num, (int)rtc->aud_send_size,
+                (int)rtc->vid_send_pts, (int)rtc->vid_send_num, (int)rtc->vid_send_size,
+                (int)rtc->aud_recv_pts, (int)rtc->aud_recv_num, (int)rtc->aud_recv_size,
+                (int)rtc->vid_recv_num, (int)rtc->vid_recv_size);
+    }
+    esp_peer_query(rtc->pc);
+    printf("\n");
+    // Clear send and receive info
+    rtc->vid_send_num = 0;
+    rtc->aud_send_num = 0;
+    rtc->aud_send_size = 0;
+    rtc->vid_send_size = 0;
+    rtc->aud_recv_num = 0;
+    rtc->aud_recv_size = 0;
+    rtc->vid_recv_num = 0;
+    rtc->vid_recv_size = 0;
+    return ESP_PEER_ERR_NONE;
+}
+
+int esp_webrtc_stop(esp_webrtc_handle_t handle)
+{
+    if (handle == NULL) {
+        return ESP_PEER_ERR_INVALID_ARG;
+    }
+    webrtc_t *rtc = (webrtc_t *)handle;
+    int ret = 0;
+    stop_stream(rtc);
+    // TODO stop agent
+    pc_close(rtc);
+    if (rtc->signaling) {
+        esp_peer_signaling_stop(rtc->signaling);
+        rtc->signaling = NULL;
+    }
+    /* B 方案: 停止 V4L2 M2M 编码器 */
+    v4l2_m2m_stop();
+    return ret;
+}
+
+int esp_webrtc_close(esp_webrtc_handle_t handle)
+{
+    if (handle == NULL) {
+        return ESP_PEER_ERR_INVALID_ARG;
+    }
+    webrtc_t *rtc = (webrtc_t *)handle;
+    esp_webrtc_stop(handle);
+    free_server_cfg(rtc);
+    SAFE_FREE(rtc->rtc_cfg.peer_cfg.extra_cfg);
+    SAFE_FREE(rtc->rtc_cfg.signaling_cfg.extra_cfg);
+    SAFE_FREE(rtc->aud_fifo);
+    free(rtc);
+    return ESP_PEER_ERR_NONE;
+}

@@ -1,0 +1,68 @@
+# Enable lwIP IGMP multicast: mDNS query needs to join 224.0.0.251:5353
+# So esp_peer can resolve browser mDNS host candidate (.local) -> LAN host direct, no TURN relay
+CONFIG_LWIP_IGMP=y
+
+# SC2336 camera: MIPI 2lane RAW8 1280x720@30fps (esp32p4_rtsp_demo 验证过的模式;
+# RAW8 1024x600@30 实测传感器不出帧 -> 播放失败, 勿再切回)
+CONFIG_CAMERA_SC2336=y
+CONFIG_CAMERA_SC2336_AUTO_DETECT_MIPI_INTERFACE_SENSOR=y
+CONFIG_CAMERA_SC2336_MIPI_RAW8_1280X720_30FPS=y
+CONFIG_CAMERA_SC2336_MIPI_DEFAULT_FMT_RAW8_1280X720_30FPS=y
+CONFIG_CAMERA_SC2336_MIPI_IF_FORMAT_INDEX_DEFAULT=9
+# DVP 格式必须保留启用 (Kconfig 无 default 时 DVP_IF_FORMAT_INDEX_DEFAULT 未定义 -> 编译错误)
+CONFIG_CAMERA_SC2336_DVP_RAW10_1280X720_30FPS=y
+CONFIG_CAMERA_SC2336_DVP_DEFAULT_FMT_RAW10_1280X720_30FPS=y
+CONFIG_CAMERA_SC2336_DVP_IF_FORMAT_INDEX_DEFAULT=0
+
+# esp_peer DTLS 自签名证书需要 mbedTLS X509 写入 (IDF6/mbedTLS4.x)
+CONFIG_MBEDTLS_X509_CREATE_C=y
+CONFIG_MBEDTLS_X509_CRT_WRITE_C=y
+
+# ---- TCP/UDP optimization for WebRTC 12Mbps streaming ----
+# TCP send/recv buffer: 5760 -> 16384, avoid blocking high-bitrate stream
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=16384
+CONFIG_LWIP_TCP_WND_DEFAULT=16384
+# TCP recv mailbox: 6 -> 16, WebRTC data+signaling concurrent sockets
+CONFIG_LWIP_TCP_RECVMBOX_SIZE=16
+# Max sockets: 10 -> 16, ICE opens multiple sockets
+CONFIG_LWIP_MAX_SOCKETS=16
+# Out-of-sequence buffer: 4 -> 8, tolerate occasional reorder
+CONFIG_LWIP_TCP_OOSEQ_MAX_PBUFS=8
+
+# ---- esp_wifi_remote WiFi optimization (C5 slave, 12Mbps WebRTC) ----
+# Buffers: 32 -> 64, keep up with high bitrate streaming
+CONFIG_WIFI_RMT_DYNAMIC_RX_BUFFER_NUM=64
+CONFIG_WIFI_RMT_DYNAMIC_TX_BUFFER_NUM=64
+# BA window: 6 -> 32, throughput bottleneck for 12Mbps
+CONFIG_WIFI_RMT_TX_BA_WIN=32
+CONFIG_WIFI_RMT_RX_BA_WIN=32
+
+# ---- esp_hosted backend for esp_wifi_remote (C5 slave over SDIO) ----
+# esp_wifi_remote LIBRARY_HOSTED requires esp_hosted; esp-extconn conflicts, removed
+CONFIG_ESP_HOSTED_ENABLED=y
+CONFIG_ESP_HOSTED_SDIO_HOST_INTERFACE=y
+CONFIG_ESP_HOSTED_SDIO_SLOT_1=y
+CONFIG_ESP_HOSTED_SDIO_4_BIT_BUS=y
+# 板级: WT9932P4-TINY 板载 ESP32-C5, 自定义 SDIO 引脚 (CMD=19/CLK=18/D0-3:14-17/RST=54)
+# 无官方开发板预设 -> CONFIG_ESP_HOSTED_P4_DEV_BOARD_NONE (默认选中)
+# (注: CONFIG_ESP32P4_EYE_C6_BOARD 是 P4X-EYE/C6 的死配置, 从机为 C5 时不生效, 已移除)
+# BT over C6 VHCI (master switch; HCI type VHCI auto-selected)
+CONFIG_ESP_HOSTED_ENABLE_BT_BLUEDROID=y
+
+# ---- H.264 V4L2 M2M encoder device (/dev/video11) ----
+# B 方案: 手动 V4L2 M2M 编码 (esp32p4_rtsp_demo 方式), 可用 V4L2 控件配 QP/GOP/码率
+CONFIG_ESP_VIDEO_ENABLE_HW_H264_VIDEO_DEVICE=y
+
+# ---- ISP 3A (AE/AWB) Pipeline Controller ----
+# 关闭: B-1 灰白基线 (无 3A). 开启后 AWB 不工作 -> 浏览器画面纯绿.
+CONFIG_ESP_VIDEO_ENABLE_ISP_PIPELINE_CONTROLLER=y
+
+# WebRTC esp_peer DTLS-SRTP needs mbedTLS DTLS (IDF6/mbedTLS4.x)
+CONFIG_MBEDTLS_SSL_PROTO_DTLS=y
+CONFIG_MBEDTLS_SSL_DTLS_SRTP=y
+# CRITICAL: GMTSSL1_1 makes IDF remove ssl_tls.c without adding port replacement -> link errors
+# CONFIG_MBEDTLS_SSL_PROTO_GMTSSL1_1 is not set
+
+
+CONFIG_CAMERA_SC2336_CUSTOMIZED_IPA_JSON_CONFIGURATION_FILE=y
+CONFIG_CAMERA_SC2336_CUSTOMIZED_IPA_JSON_CONFIGURATION_FILE_PATH="components/camera_config/sc2336_custom.json"

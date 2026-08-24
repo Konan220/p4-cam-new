@@ -1,0 +1,15 @@
+## IDF Component Manager Manifest File
+dependencies:
+  idf:
+    version: '>=5.4'
+  # WiFi (esp_wifi_remote + esp_hosted 后端, SDIO 到 C5 协处理器)
+  # NOTE: esp-extconn 已移除 — 与 esp-hosted 冲突 (官方文档要求)
+  espressif/esp_wifi_remote: ^1.6.3
+  # WebRTC 官方组件 (esp_webrtc/webrtc_utils/media_lib_utils/av_render 为本地 components/)
+  espressif/esp_capture: "^1.0"
+  espressif/esp_video: "^2.3"
+  espressif/esp_peer: "^1.5.3"
+  espressif/esp_cam_sensor: "^2.3"
+  espressif/media_lib_sal: "*"
+  # cJSON
+  espressif/cjson: "^1.7.17"

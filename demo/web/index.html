@@ -1,0 +1,990 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>摄像头调试台</title>
+  <script src="https://unpkg.com/mqtt/dist/mqtt.min.js"></script>
+  <style>
+    :root {
+      --bg: #0b0e16; --panel: rgba(22, 26, 38, .82); --panel-solid: #161a26;
+      --border: #262c3d; --border-soft: rgba(255,255,255,.05);
+      --ink: #e6edf7; --muted: #7c89a8; --accent: #4f8cff;
+      --accent2: #22d3ee; --green: #34d399; --red: #f87171;
+      --yellow: #fbbf24; --radius: 14px; --shadow: 0 8px 28px rgba(0,0,0,.35);
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { color: var(--ink);
+      font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+      font-size: 14px; min-height: 100vh;
+      background:
+        radial-gradient(1100px 500px at 85% -10%, rgba(79,140,255,.14), transparent 60%),
+        radial-gradient(900px 460px at -10% 20%, rgba(34,211,238,.10), transparent 55%),
+        var(--bg);
+      background-attachment: fixed; }
+    header { display: flex; align-items: center; justify-content: space-between;
+      gap: 12px; padding: 14px 22px; position: sticky; top: 0; z-index: 10;
+      background: rgba(11,14,22,.72); backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      border-bottom: 1px solid var(--border-soft); }
+    .brand { font-size: 17px; font-weight: 800; letter-spacing: .5px;
+      background: linear-gradient(90deg, var(--accent), var(--accent2));
+      -webkit-background-clip: text; background-clip: text;
+      -webkit-text-fill-color: transparent; }
+    .brand small { font-size: 11px; color: var(--muted); font-weight: 400; margin-left: 8px; }
+    .badges { display: flex; gap: 8px; flex-wrap: wrap; }
+    .badge { font-size: 11px; padding: 4px 12px; border-radius: 999px;
+      border: 1px solid var(--border-soft); background: rgba(34,38,58,.6); color: var(--muted);
+      white-space: nowrap; backdrop-filter: blur(6px); }
+    .badge.ok  { color: var(--green);  border-color: rgba(34,197,94,.3);  background: rgba(34,197,94,.08); }
+    .badge.bad { color: var(--red);    border-color: rgba(239,68,68,.3);   background: rgba(239,68,68,.08); }
+    .badge.live { color: #fff; background: var(--red); border-color: transparent; font-weight: 700; display: none; }
+    .badge.live.on { display: inline; }
+    .layout { display: grid; grid-template-columns: 340px 1fr; gap: 16px;
+      padding: 18px 22px 28px; max-width: 1500px; margin: 0 auto; align-items: start; }
+    .layout > div:first-child { position: sticky; top: 68px; max-height: calc(100vh - 84px);
+      overflow-y: auto; scrollbar-width: thin; padding-right: 2px; }
+    @media (max-width: 900px) {
+      .layout { grid-template-columns: 1fr; gap: 14px; padding: 12px 12px 22px; }
+      /* 取消左侧吸顶滚动，改整体滚动 */
+      .layout > div:first-child { position: static; max-height: none; overflow: visible; }
+      /* 视频/播放区优先显示在顶部 */
+      .layout > div:last-child { order: -1; }
+      header { padding: 10px 14px; flex-wrap: wrap; }
+      .brand { font-size: 15px; }
+      .brand small { display: none; }
+      .badge { padding: 3px 9px; font-size: 10px; }
+      /* touch 友好按钮 */
+      button { padding: 12px 14px; font-size: 14px; min-height: 44px; }
+      .btn-row { gap: 10px; }
+      .row2, .row3 { grid-template-columns: 1fr; gap: 0; }
+      .video-wrap { aspect-ratio: 16/9; }
+      .intercom-bar { flex-wrap: wrap; }
+      .intercom-info { flex: 1 1 100%; }
+      #eventLog { height: 200px; }
+      /* 卡片折叠：默认只展示标题，点击展开 */
+      .card-title { cursor: pointer; user-select: none; }
+      .card-title .fold-arrow { margin-left: auto; font-size: 11px; color: var(--muted);
+        transition: transform .2s; }
+      .card.collapsed > *:not(:first-child) { display: none; }
+      .card.collapsed .fold-arrow { transform: rotate(-90deg); }
+    }
+    .card { background: var(--panel); border: 1px solid var(--border-soft);
+      border-radius: var(--radius); padding: 16px; box-shadow: var(--shadow);
+      backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); }
+    .card + .card { margin-top: 12px; }
+    .card-title { font-size: 12px; font-weight: 700; color: var(--muted);
+      text-transform: uppercase; letter-spacing: 1px; margin-bottom: 14px;
+      display: flex; align-items: center; gap: 8px; }
+    .card-title::before { content: ''; width: 3px; height: 12px; border-radius: 2px;
+      background: linear-gradient(180deg, var(--accent), var(--accent2)); }
+    label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; margin-top: 10px; }
+    label:first-of-type { margin-top: 0; }
+    input, select, textarea { width: 100%; background: #12151e;
+      border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px;
+      color: var(--ink); font: inherit; font-size: 13px; outline: none; }
+    textarea { resize: vertical; min-height: 56px; font-family: monospace; font-size: 12px; }
+    input:focus, select:focus, textarea:focus { border-color: var(--accent); }
+    .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .row3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; }
+    .btn-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+    button { border: none; border-radius: 9px; padding: 9px 16px;
+      font: inherit; font-size: 13px; font-weight: 600;
+      cursor: pointer; color: #fff; background: #262c3d;
+      transition: transform .08s, filter .12s, box-shadow .15s; }
+    button:hover { filter: brightness(1.18); transform: translateY(-1px); }
+    button:active { transform: translateY(0); filter: brightness(.9); }
+    button.primary { background: linear-gradient(135deg, var(--accent), #2f6fe0);
+      box-shadow: 0 4px 16px rgba(79,140,255,.28); }
+    button.danger  { background: linear-gradient(135deg, var(--red), #dc2626); }
+    button.intercom-active { background: var(--red); }
+    button:disabled { opacity: .4; cursor: not-allowed; filter: none; transform: none; }
+    .video-wrap { position: relative; background: #05070c; border-radius: var(--radius);
+      overflow: hidden; aspect-ratio: 16/9; border: 1px solid var(--border-soft);
+      box-shadow: 0 16px 44px rgba(0,0,0,.45); }
+    .video-wrap.playing { border-color: rgba(52,211,153,.35); }
+    #remoteVideo { width: 100%; height: 100%; object-fit: contain; background: #000; display: block; }
+    .video-placeholder { position: absolute; inset: 0; display: flex; flex-direction: column;
+      align-items: center; justify-content: center; gap: 12px; color: var(--muted); font-size: 13px; }
+    .video-placeholder svg { opacity: .3; }
+    .video-placeholder.hidden { display: none; }
+    .video-overlay { position: absolute; bottom: 0; left: 0; right: 0; padding: 8px 12px;
+      background: linear-gradient(transparent, rgba(0,0,0,.7));
+      display: flex; align-items: center; gap: 8px; font-size: 11px; color: #aaa;
+      opacity: 0; transition: opacity .3s; }
+    .video-wrap:hover .video-overlay, .video-wrap.playing .video-overlay { opacity: 1; }
+    #iceTypeLabel { margin-left: auto; }
+    .intercom-bar { display: flex; align-items: center; gap: 10px; padding: 12px 14px;
+      background: var(--panel); border: 1px solid var(--border-soft); border-radius: 12px;
+      margin-top: 12px; box-shadow: var(--shadow); }
+    .intercom-icon { width: 40px; height: 40px; border-radius: 50%; background: #2a2d3a;
+      display: flex; align-items: center; justify-content: center; font-size: 18px; flex-shrink: 0; }
+    .intercom-icon.active { background: rgba(239,68,68,.25); }
+    .intercom-info { flex: 1; }
+    .intercom-info strong { display: block; font-size: 13px; }
+    .intercom-info small { color: var(--muted); font-size: 11px; }
+    .stat-row { display: flex; align-items: center; justify-content: space-between;
+      padding: 8px 0; border-bottom: 1px solid var(--border-soft); font-size: 12px;
+      transition: background .15s; }
+    .stat-row:hover { background: rgba(255,255,255,.03); }
+    .stat-row:last-child { border-bottom: none; }
+    .stat-row .key { color: var(--muted); }
+    .stat-row .val { font-family: monospace; }
+    .val.ok   { color: var(--green); }
+    .val.warn { color: var(--yellow); }
+    .val.bad  { color: var(--red); }
+    .log-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
+    #eventLog { height: 280px; overflow-y: auto; font-family: ui-monospace, "SF Mono", Consolas, monospace; font-size: 11px;
+      line-height: 1.6; background: #080a11; border: 1px solid var(--border-soft);
+      border-radius: 8px; padding: 10px 12px; color: #94a3b8; scrollbar-width: thin; }
+    .ev { padding: 3px 0; border-bottom: 1px solid rgba(255,255,255,.04); word-break: break-all; }
+    .ev.out { color: #60a5fa; }
+    .ev.in  { color: #86efac; }
+    .ev.sys { color: var(--muted); font-style: italic; }
+    hr { border: none; border-top: 1px solid var(--border); margin: 14px 0; }
+  </style>
+</head>
+<body>
+
+<header>
+  <div class="brand">摄像头调试台 <small id="deviceLabel">Bunopili_V3CDC75815738</small></div>
+  <div class="badges">
+    <span class="badge bad" id="mqttBadge">MQTT 离线</span>
+    <span class="badge" id="webrtcBadge">WebRTC 待机</span>
+    <span class="badge live" id="liveBadge">● 直播中</span>
+  </div>
+</header>
+
+<div class="layout">
+  <!-- 左侧：配置 -->
+  <div>
+    <div class="card">
+      <div class="card-title">MQTT 连接</div>
+      <label>服务器地址（WebSocket）</label>
+      <input id="wsUrl" value="ws://mqtt.bunopili.green:8083/mqtt">
+      <div class="row3">
+        <div><label>客户端 ID</label><input id="mqttClientId" autocomplete="off"></div>
+        <div><label>账号</label><input id="mqttUser" autocomplete="username"></div>
+        <div><label>密码</label><input id="mqttPass" type="password" autocomplete="current-password"></div>
+      </div>
+      <label>设备 ID（话题订阅）</label>
+      <input id="deviceId" value="Bunopili_V3CDC75815738">
+      <div class="btn-row">
+        <button class="primary" id="connectBtn">连接</button>
+        <button id="disconnectBtn">断开</button>
+      </div>
+      <div style="font-size:11px;color:var(--muted);margin-top:8px;" id="topicHint">话题：device/Bunopili_V3CDC75815738/command</div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">ICE / TURN 服务器</div>
+      <label>地址</label>
+      <input id="turnUrl" value="turn:relay.bunopili.green:3478">
+      <div class="row2">
+        <div><label>用户名</label><input id="turnUser" value="admin"></div>
+        <div><label>密码</label><input id="turnPass" type="password" value="123456"></div>
+      </div>
+      <label>候选类型（可多选组合）</label>
+      <div style="display:flex;gap:14px;flex-wrap:wrap;margin-top:2px;">
+        <label style="display:flex;align-items:center;gap:5px;font-size:12px;color:var(--muted);cursor:pointer;">
+          <input type="checkbox" id="iceHost" checked style="accent-color:var(--accent);width:15px;height:15px;"> 内网
+        </label>
+        <label style="display:flex;align-items:center;gap:5px;font-size:12px;color:var(--muted);cursor:pointer;">
+          <input type="checkbox" id="iceSrflx" checked style="accent-color:var(--accent);width:15px;height:15px;"> 公网
+        </label>
+        <label style="display:flex;align-items:center;gap:5px;font-size:12px;color:var(--muted);cursor:pointer;">
+          <input type="checkbox" id="iceRelay" style="accent-color:var(--accent);width:15px;height:15px;"> 中继
+        </label>
+      </div>
+      <label>视频编码</label>
+      <select id="videoCodec">
+        <option value="h265">H.265（推荐）</option>
+        <option value="h264">H.264</option>
+        <option value="auto">自动协商</option>
+      </select>
+    </div>
+
+    <div class="card">
+      <div class="card-title">设备信息</div>
+      <div class="stat-row"><span class="key">型号</span><span class="val" id="vModel">—</span></div>
+      <div class="stat-row"><span class="key">固件</span><span class="val" id="vFw">—</span></div>
+      <div class="stat-row"><span class="key">视频</span><span class="val" id="vVideo">—</span></div>
+      <div class="stat-row"><span class="key">码率</span><span class="val" id="vBitrate">—</span></div>
+      <div class="stat-row"><span class="key">WebRTC 后端</span><span class="val" id="vBackend">—</span></div>
+      <div class="stat-row"><span class="key">ICE 类型</span><span class="val" id="vIceType">—</span></div>
+      <div class="stat-row"><span class="key">AutoIR</span><span class="val" id="vAutoIR">—</span></div>
+      <div class="stat-row"><span class="key">音频</span><span class="val" id="vAudio">—</span></div>
+      <div class="stat-row"><span class="key">OSD</span><span class="val" id="vOsd">—</span></div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">设备控制</div>
+      <div class="btn-row">
+        <button data-command="device_info">查询信息</button>
+        <button data-command="status">详细状态</button>
+        <button class="danger" data-command="stop">停止服务</button>
+      </div>
+      <div class="btn-row">
+        <button id="provisionBtn" title="启动 QR 扫码配网流程">📷 QR 扫码配网</button>
+        <button class="danger" id="factoryResetBtn">✖ 恢复出厂</button>
+      </div>
+      <hr>
+      <div class="card-title" style="margin-bottom:8px;">LED 控制</div>
+      <div class="btn-row">
+        <button id="ledOnBtn"  style="background:var(--green)">💡 开灯</button>
+        <button id="ledOffBtn">💡 关灯</button>
+        <button id="ledToggleBtn">💡 切换</button>
+      </div>
+      <hr>
+      <div class="card-title" style="margin-bottom:8px;">功能开关</div>
+      <div class="btn-row">
+        <button id="osdOnBtn"  style="background:var(--green)">OSD 开</button>
+        <button id="osdOffBtn">OSD 关</button>
+      </div>
+      <div class="btn-row">
+        <button id="autoirOnBtn"  style="background:var(--green)">AutoIR 开</button>
+        <button id="autoirOffBtn">AutoIR 关</button>
+      </div>
+      <div class="btn-row">
+        <button id="audioOnBtn"  style="background:var(--green)">音频 开</button>
+        <button id="audioOffBtn">音频 关</button>
+      </div>
+      <hr>
+      <div class="card-title" style="margin-bottom:8px;">自定义命令</div>
+      <textarea id="customJson" rows="2">{"type":"device_info"}</textarea>
+      <div class="btn-row">
+        <button id="sendCustomBtn">发送 JSON</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 右侧：视频 + 日志 -->
+  <div>
+    <div class="video-wrap" id="videoWrap">
+      <video id="remoteVideo" autoplay playsinline muted></video>
+      <div class="video-placeholder" id="videoPlaceholder">
+        <svg width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.2">
+          <rect x="2" y="4" width="15" height="13" rx="2"/>
+          <polygon points="22,7 17,12 22,17"/>
+        </svg>
+        <span>等待视频流…</span>
+      </div>
+      <div class="video-overlay">
+        <span id="codecLabel">—</span>
+        <span id="resLabel">—</span>
+        <span id="iceTypeLabel">ICE: —</span>
+      </div>
+    </div>
+
+    <div style="display:flex;gap:10px;margin-top:12px;flex-wrap:wrap;">
+      <button class="primary" id="startBtn" style="flex:1;min-width:120px;" disabled>▶ 开始观看</button>
+      <button class="danger"  id="stopBtn"  style="flex:1;min-width:120px;" disabled>■ 停止</button>
+    </div>
+
+    <div class="intercom-bar">
+      <div class="intercom-icon" id="intercomIcon">🎤</div>
+      <div class="intercom-info">
+        <strong>语音对讲</strong>
+        <small id="intercomStatus">未开启 · 需先建立连接</small>
+      </div>
+      <button id="speakerBtn" disabled>🔈 扬声器</button>
+      <button id="intercomBtn" disabled>🎤 麦克风</button>
+    </div>
+
+    <div class="card" style="margin-top:12px;">
+      <div class="log-head">
+        <span class="card-title" style="margin:0;">事件日志</span>
+        <div style="display:flex;gap:6px;">
+          <button id="copyLogBtn" style="font-size:11px;padding:4px 10px;">📋 复制</button>
+          <button id="clearLogBtn" style="font-size:11px;padding:4px 10px;">清空</button>
+        </div>
+      </div>
+      <div id="eventLog"></div>
+    </div>
+  </div>
+</div>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const state = { client: null, pc: null, cmdTopic: '', evtTopic: '' };
+
+/* ── 本地存储 ── */
+const SAVE_KEYS = ['wsUrl','deviceId','mqttUser','mqttPass','mqttClientId','turnUrl','turnUser','videoCodec'];
+const ICE_MODE_KEYS = ['iceHost','iceSrflx','iceRelay'];
+function saveSettings() {
+  SAVE_KEYS.forEach(k => { const el = $(k); if (el) localStorage.setItem('cam_' + k, el.value); });
+  ICE_MODE_KEYS.forEach(k => { const el = $(k); if (el) localStorage.setItem('cam_' + k, el.checked ? '1' : '0'); });
+}
+function loadSettings() {
+  SAVE_KEYS.forEach(k => { const v = localStorage.getItem('cam_' + k); const el = $(k); if (v && el && v !== '') el.value = v; });
+  ICE_MODE_KEYS.forEach(k => { const v = localStorage.getItem('cam_' + k); const el = $(k); if (el && v !== null) el.checked = (v === '1'); });
+  /* 客户端 ID / 账号 / 密码第一次生成后三者保持一致并持久化 */
+  const cidEl = $('mqttClientId'), userEl = $('mqttUser'), passEl = $('mqttPass');
+  if (cidEl && !cidEl.value.trim()) {
+    const generated = 'cam-' + Math.random().toString(36).slice(2, 10);
+    cidEl.value  = generated;
+    if (userEl && !userEl.value.trim()) userEl.value = generated;
+    if (passEl && !passEl.value.trim()) passEl.value = generated;
+    localStorage.setItem('cam_mqttClientId', generated);
+    localStorage.setItem('cam_mqttUser',      generated);
+    localStorage.setItem('cam_mqttPass',      generated);
+  }
+  updateTopics();
+}
+
+/* ── 话题 ── */
+function updateTopics() {
+  const id = $('deviceId').value.trim() || 'Bunopili_V3CDC75815738';
+  state.cmdTopic = 'device/' + id + '/command';
+  state.evtTopic = 'device/' + id + '/event';
+  $('topicHint').textContent = '话题：' + state.cmdTopic;
+  $('deviceLabel').textContent = id;
+}
+
+/* ── 日志 ── */
+function log(text, cls) {
+  const div = document.createElement('div');
+  div.className = 'ev ' + (cls || '');
+  div.textContent = new Date().toLocaleTimeString('zh-CN') + '  ' + text;
+  $('eventLog').prepend(div);
+}
+
+/* ── 一键复制日志 ── */
+function copyLogs() {
+  const rows = Array.from(document.querySelectorAll('#eventLog .ev'))
+    .map(el => el.textContent.trim())
+    .filter(t => t.length > 0)
+    .reverse();   /* prepend 新日志在上 → 反转成时间正序（旧→新） */
+  if (rows.length === 0) { log('没有可复制的日志', 'sys'); return; }
+  const text = '【摄像头调试台日志 ' + new Date().toLocaleString('zh-CN') + '】\n' + rows.join('\n');
+  const ok = () => log('已复制 ' + rows.length + ' 条日志到剪贴板', 'sys');
+  if (navigator.clipboard && window.isSecureContext) {
+    navigator.clipboard.writeText(text).then(ok).catch(() => fallbackCopy(text, ok));
+  } else {
+    fallbackCopy(text, ok);
+  }
+}
+function fallbackCopy(text, done) {
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  try { document.execCommand('copy'); done(); }
+  catch (e) { log('复制失败: ' + e.message, 'sys'); }
+  document.body.removeChild(ta);
+}
+
+/* ── 徽章 ── */
+function setBadge(id, text, cls) {
+  const el = $(id);
+  el.textContent = text;
+  el.className = 'badge ' + (cls || '');
+}
+
+/* ── 发布命令 ── */
+function publishCmd(payload) {
+  updateTopics();
+  saveSettings();
+  if (!state.client || !state.client.connected) {
+    log('MQTT 离线，命令未发送', 'sys');
+    return;
+  }
+  const str = typeof payload === 'string' ? payload : JSON.stringify(payload);
+  state.client.publish(state.cmdTopic, str, { qos: 0, retain: false });
+  log('→ ' + str, 'out');
+}
+
+/* ── MQTT 连接 ── */
+function connectMqtt() {
+  updateTopics();
+  saveSettings();
+  if (!window.mqtt) { log('mqtt.js 未加载', 'sys'); return; }
+  if (state.client) state.client.end(true);
+
+  const rawClientId = $('mqttClientId').value.trim();
+  const clientId = rawClientId || 'cam-' + Math.random().toString(36).slice(2, 10);
+  /* LWT：浏览器任何方式断开（刷新/关闭/断网），broker 自动向设备发 bye */
+  const willTopic = 'device/' + ($('deviceId').value.trim() || 'Bunopili_V3CDC75815738') + '/command';
+  const opts = {
+    clientId,
+    clean: true,
+    reconnectPeriod: 4000,
+    connectTimeout: 10000,
+    will: {
+      topic:   willTopic,
+      payload: JSON.stringify({ type: 'bye' }),
+      qos:     1,
+      retain:  false,
+    },
+  };
+  if ($('mqttUser').value) opts.username = $('mqttUser').value;
+  if ($('mqttPass').value) opts.password = $('mqttPass').value;
+
+  setBadge('mqttBadge', 'MQTT 连接中…', '');
+  log('连接 ' + $('wsUrl').value.trim(), 'sys');
+  state.client = mqtt.connect($('wsUrl').value.trim(), opts);
+
+  state.client.on('connect', () => {
+    setBadge('mqttBadge', 'MQTT 在线', 'ok');
+    log('MQTT 已连接', 'sys');
+    updateTopics();
+    state.client.subscribe(state.evtTopic);
+    publishCmd({ type: 'device_info' });
+    $('startBtn').disabled = false;
+  });
+  state.client.on('reconnect', () => setBadge('mqttBadge', 'MQTT 重连…', ''));
+  state.client.on('close', () => {
+    setBadge('mqttBadge', 'MQTT 离线', 'bad');
+    $('startBtn').disabled = true;
+  });
+  state.client.on('error', e => log('MQTT 错误: ' + e.message, 'sys'));
+  state.client.on('message', (_, msg) => handleEvent(msg.toString()));
+}
+
+/* ── WebRTC 状态 ── */
+let _pendingCandidates = [];
+let _remoteDescReady   = false;
+let _audioSender       = null;
+let _micStream         = null;
+let _remoteAudioEl     = null;
+let _statsTimer        = null;
+let _relayAllowed      = false;   /* 当前是否放开 TURN 中继（P2P 失败降级后为 true） */
+let _relayEnabled      = false;   /* 用户是否勾选"中继"候选（组合选择） */
+let _p2pTimeoutTimer   = null;
+
+/* ── ICE 候选类型组合选择 ── */
+function getIceSelection() {
+  return {
+    host:  $('iceHost').checked,
+    srflx: $('iceSrflx').checked,
+    relay: $('iceRelay').checked,
+  };
+}
+
+/* ── 信令事件处理 ── */
+function handleEvent(text) {
+  log('← ' + (text.length > 200 ? text.slice(0, 200) + '…' : text), 'in');
+  let ev;
+  try { ev = JSON.parse(text); } catch (_) { return; }
+
+  if (ev.type === 'device_info') {
+    if (ev.device_id) { $('deviceId').value = ev.device_id; updateTopics(); }
+    if (ev.model)     $('vModel').textContent = ev.model;
+    if (ev.firmware_version) $('vFw').textContent = ev.firmware_version;
+    if (ev.video_codec) $('videoCodec').value = ev.video_codec.toLowerCase();
+    const codec = ev.video_codec || '';
+    const res   = (ev.width || '?') + '×' + (ev.height || '?');
+    const fps   = ev.fps  != null ? ev.fps  + 'fps' : '';
+    $('vVideo').textContent   = [res, fps, codec].filter(Boolean).join(' @ ').replace(' @  ', ' ');
+    if (ev.video_bitrate_kbps != null) $('vBitrate').textContent = ev.video_bitrate_kbps + ' kbps';
+    $('vBackend').textContent = ev.webrtc_backend || '—';
+    if (ev.autoir_enabled != null) $('vAutoIR').textContent = ev.autoir_enabled ? '已开启' : '已关闭';
+    if (ev.audio_enabled  != null) $('vAudio').textContent  = ev.audio_enabled  ? '已开启（G.711µ）' : '已关闭';
+    if (ev.osd_enabled    != null) $('vOsd').textContent    = ev.osd_enabled    ? '已开启' : '已关闭';
+  }
+
+  if (ev.type === 'webrtc_status' || ev.type === 'webrtc_adapter') {
+    if (ev.backend) $('vBackend').textContent = ev.backend;
+    if (ev.stage) setBadge('webrtcBadge', ev.stage, ev.ok === false ? 'bad' : 'ok');
+  }
+
+  /* answer — 设置远端描述，然后释放缓冲候选 */
+  if (ev.type === 'answer' && state.pc && ev.sdp) {
+    state.pc.setRemoteDescription({ type: 'answer', sdp: ev.sdp })
+      .then(() => {
+        _remoteDescReady = true;
+        log('应答已设置，释放 ' + _pendingCandidates.length + ' 个缓冲候选', 'sys');
+        const buf = _pendingCandidates.splice(0);
+        buf.forEach(safeAddCandidate);
+      })
+      .catch(e => log('setRemoteDescription 失败: ' + e.message, 'sys'));
+  }
+
+  /* candidate — answer 到达前先缓冲 */
+  if (ev.type === 'candidate' && state.pc && ev.candidate) {
+    if (_remoteDescReady) safeAddCandidate(ev.candidate);
+    else _pendingCandidates.push(ev.candidate);
+  }
+}
+
+function safeAddCandidate(candidate) {
+  if (!state.pc) return;
+  try {
+    /* 设备端优先发送 OLD 兼容的裸 candidate 字符串；这里保留 JSON 对象兼容。 */
+    if (typeof candidate === 'string') {
+      const s = candidate.trim();
+      if (s.startsWith('{')) {
+        try { candidate = JSON.parse(s); } catch (_) {}
+      }
+    }
+    let cstr = typeof candidate === 'string' ? candidate.trim() : (candidate.candidate || '').trim();
+    if (cstr.startsWith('a=')) cstr = cstr.slice(2);
+    /* 按用户勾选的候选类型过滤远端候选（组合选择）：
+     *  - 纯中继（只勾中继，本地 iceTransportPolicy='relay'）：本地只有 relay 候选，
+     *    远端任意类型（host/srflx/relay）都可与本地 relay 配对（经 TURN 中继），全部接受
+     *  - relay：仅在放开中继（_relayAllowed=true）且勾选"中继"时接受
+     *  - host / srflx：仅在对应勾选时接受
+     *  - prflx（打洞对等反射）：P2P 打洞的产物，始终接受 */
+    const _typMatch = cstr.match(/\btyp (\w+)/);
+    if (_typMatch) {
+      const _sel = getIceSelection();
+      const _onlyRelay = _sel.relay && !_sel.host && !_sel.srflx;
+      const _t   = _typMatch[1];
+      const _allow = (_t === 'prflx')
+        || (_onlyRelay)
+        || (_t === 'host'  && _sel.host)
+        || (_t === 'srflx' && _sel.srflx)
+        || (_t === 'relay' && _relayAllowed && _sel.relay);
+      if (!_allow) {
+        log('忽略远端候选 ' + _t + ': ' + cstr.slice(0, 50), 'sys');
+        return;
+      }
+    }
+    const mid  = (typeof candidate === 'object' && candidate.sdpMid      != null) ? String(candidate.sdpMid)      : '0';
+    const midx = (typeof candidate === 'object' && candidate.sdpMLineIndex != null) ? Number(candidate.sdpMLineIndex) : 0;
+    log('addIceCandidate mid=' + mid + ' idx=' + midx + ' ' + cstr.slice(0, 60), 'sys');
+    state.pc.addIceCandidate({ candidate: cstr, sdpMid: mid, sdpMLineIndex: midx }).catch(e => log('addIceCandidate 失败: ' + e.message, 'sys'));
+  } catch (_) {}
+}
+
+/* ── ICE 类型轮询 ── */
+function startStatsTimer() {
+  stopStatsTimer();
+  _statsTimer = setInterval(() => {
+    if (!state.pc) return;
+    state.pc.getStats().then(stats => {
+      /* 优先选 nominated（浏览器实际选中的传输对）；找不到再退回 succeeded。
+       * 避免误把未使用的 relay 候选对当成实际连接类型。 */
+      let pair = null;
+      stats.forEach(r => {
+        if (r.type === 'candidate-pair' && r.nominated === true && (r.state === 'succeeded' || r.selected)) {
+          if (!pair || r.priority > pair.priority) pair = r;
+        }
+      });
+      if (!pair) {
+        stats.forEach(r => {
+          if (r.type === 'candidate-pair' && (r.state === 'succeeded' || r.selected)) {
+            if (!pair || r.priority > pair.priority) pair = r;
+          }
+        });
+      }
+      if (!pair) return;
+      let local = null, remote = null;
+      stats.forEach(r => {
+        if (r.id === pair.localCandidateId)  local  = r;
+        if (r.id === pair.remoteCandidateId) remote = r;
+      });
+      if (remote) {
+        const lt = (local && local.candidateType) || '?';
+        const rt = remote.candidateType || '?';
+        const isRelay = (lt === 'relay' || rt === 'relay');
+        const label = isRelay ? 'TURN 中继' : (lt === 'srflx' || rt === 'srflx') ? 'P2P 公网' : 'P2P 内网';
+        $('iceTypeLabel').textContent = 'ICE: ' + label;
+        $('vIceType').textContent = label + '（本地 ' + lt + ' · 远端 ' + rt + ' · ' + (remote.protocol || 'udp') + '）';
+        $('vIceType').className = 'val ' + (isRelay ? 'warn' : 'ok');
+        $('iceTypeLabel').className = isRelay ? 'badge' : 'badge';
+      }
+    }).catch(() => {});
+  }, 3000);
+}
+function stopStatsTimer() {
+  if (_statsTimer) { clearInterval(_statsTimer); _statsTimer = null; }
+}
+
+/* ── 开始 WebRTC ── */
+async function startWebrtc() {
+  $('startBtn').disabled = true;
+  $('stopBtn').disabled  = false;
+
+  /* 先发 bye 清理设备端残留 */
+  publishCmd({ type: 'bye' });
+  await new Promise(r => setTimeout(r, 400));
+
+  const turnUrl  = $('turnUrl').value.trim() || 'stun:stun.l.google.com:19302';
+  const turnUser = $('turnUser').value.trim();
+  const turnPass = $('turnPass').value.trim();
+  const stunUrl  = turnUrl.replace(/^turn:/, 'stun:').replace(/\?.*$/, '');
+
+  /* 候选类型组合选择：按勾选决定 STUN/TURN 与传输策略。
+   *  - 勾"公网" → 加 STUN（收集 srflx）
+   *  - 放开中继（_relayAllowed 且勾"中继"）→ 加 TURN
+   *  - 只勾"中继" → iceTransportPolicy='relay' 纯中继
+   * 默认 内网+公网 → P2P 直连优先；未勾中继则永不降级中继。 */
+  const _sel = getIceSelection();
+  _relayEnabled = _sel.relay;
+  const _onlyRelay = _sel.relay && !_sel.host && !_sel.srflx;
+  if (_onlyRelay) {
+    _relayAllowed = true;   /* 用户只要中继：直接允许 */
+    log('纯中继模式：设备端需 ice_transport_policy=7（含中继）才能收到视频', 'sys');
+  }
+
+  const iceServers = [];
+  if (_sel.srflx) iceServers.push({ urls: stunUrl });
+  if (_relayAllowed && _sel.relay && turnUser) {
+    iceServers.push(
+      { urls: turnUrl,                    username: turnUser, credential: turnPass },
+      { urls: turnUrl + '?transport=tcp', username: turnUser, credential: turnPass },
+    );
+    log('已允许 TURN 中继（勾选中继）', 'sys');
+  } else {
+    log('候选类型: ' + (_sel.host ? '内网 ' : '') + (_sel.srflx ? '公网 ' : '') + (_sel.relay ? '中继 ' : '') + '→ P2P 直连优先', 'sys');
+  }
+
+  _pendingCandidates = [];
+  _remoteDescReady   = false;
+  _audioSender       = null;
+
+  state.pc = new RTCPeerConnection({ iceServers, iceTransportPolicy: _onlyRelay ? 'relay' : 'all', iceCandidatePoolSize: 2 });
+
+  /* P2P 超时降级：若 8 秒仍未建立连接，自动重建 PeerConnection 并允许 TURN 中继 */
+  if (_p2pTimeoutTimer) { clearTimeout(_p2pTimeoutTimer); _p2pTimeoutTimer = null; }
+  _p2pTimeoutTimer = setTimeout(() => {
+    if (!_relayAllowed && _relayEnabled) {   /* 仅当用户勾选"中继"才降级 */
+      const s = state.pc ? state.pc.connectionState : 'new';
+      if (s !== 'connected' && s !== 'completed') {
+        log('P2P 直连超时（8s），降级到 TURN 中继重试…', 'sys');
+        _relayAllowed = true;
+        if (state.pc) {
+          try { state.pc.close(); } catch (_) {}
+          state.pc = null;
+        }
+        startWebrtc().catch(e => log('降级重连失败: ' + e.message, 'sys'));
+      }
+    }
+  }, 8000);
+
+  /* 音频必须先于视频添加（metaRTC answer SDP 固定 audio→video 顺序） */
+  const audioTr = state.pc.addTransceiver('audio', { direction: 'sendrecv' });
+  _audioSender = audioTr.sender;
+  const videoTr = state.pc.addTransceiver('video', { direction: 'recvonly' });
+  let _effectiveCodec = $('videoCodec').value;
+  if (videoTr.setCodecPreferences && window.RTCRtpReceiver) {
+    try {
+      const selectedCodec = $('videoCodec').value;
+      const codecs = RTCRtpReceiver.getCapabilities('video').codecs || [];
+      const lower = c => (c.mimeType || '').toLowerCase();
+      const h264 = codecs.filter(c => lower(c).includes('h264'));
+      const h265 = codecs.filter(c => lower(c).includes('h265') || lower(c).includes('hvc1'));
+      const rest = codecs.filter(c => !lower(c).includes('h264') && !lower(c).includes('h265') && !lower(c).includes('hvc1'));
+      if (selectedCodec === 'h264' && h264.length) videoTr.setCodecPreferences([...h264, ...rest]);
+      if (selectedCodec === 'h265') {
+        if (h265.length) {
+          videoTr.setCodecPreferences([...h265, ...h264, ...rest]);
+        } else {
+          /* 当前浏览器不支持 H.265 WebRTC 解码（Chrome/Edge 需要硬件解码器且版本 ≥107），
+           * 自动降级到 H.264 避免 PT 不对齐导致不出图。 */
+          log('当前浏览器不支持 H.265 WebRTC 解码，已自动降级为 H.264', 'sys');
+          _effectiveCodec = 'h264';
+          if (h264.length) videoTr.setCodecPreferences([...h264, ...rest]);
+        }
+      }
+    } catch (e) {
+      log('设置视频编码优先级失败: ' + e.message, 'sys');
+    }
+  }
+
+  state.pc.ontrack = evt => {
+    log('收到媒体轨道: ' + evt.track.kind, 'sys');
+    if (evt.track.kind === 'audio') {
+      if (!_remoteAudioEl) {
+        _remoteAudioEl = document.createElement('audio');
+        _remoteAudioEl.autoplay    = false;   /* 扬声器需手动开启 */
+        _remoteAudioEl.playsInline = true;
+        _remoteAudioEl.style.display = 'none';
+        document.body.appendChild(_remoteAudioEl);
+      }
+      _remoteAudioEl.srcObject = (evt.streams && evt.streams[0]) ? evt.streams[0] : new MediaStream([evt.track]);
+      /* 仅绑定 srcObject，不自动播放 — 扬声器按钮控制 */
+      return;
+    }
+    const videoEl = $('remoteVideo');
+    videoEl.srcObject = (evt.streams && evt.streams[0]) ? evt.streams[0] : new MediaStream([evt.track]);
+    videoEl.play().catch(e => log('视频播放失败: ' + e.message + ' (codec=' + _effectiveCodec + ')', 'sys'));
+    videoEl.onerror = e => {
+      const msg = videoEl.error ? (videoEl.error.code + ':' + videoEl.error.message) : String(e);
+      log('视频解码错误: ' + msg + '，3 秒后自动重连', 'sys');
+      /* 触发一次干净的 stop+start, 让后端重新切到当前选定 codec */
+      setTimeout(() => {
+        if (state.pc) {
+          stopWebrtc();
+          setTimeout(() => startWebrtc().catch(err => log('自动重连失败: ' + err.message, 'sys')), 800);
+        }
+      }, 3000);
+    };
+    $('videoPlaceholder').classList.add('hidden');
+    $('videoWrap').classList.add('playing');
+    $('liveBadge').classList.add('on');
+    setBadge('webrtcBadge', '视频接收中', 'ok');
+    videoEl.onloadedmetadata = () => {
+      $('resLabel').textContent = videoEl.videoWidth + '×' + videoEl.videoHeight;
+    };
+  };
+
+  /* 只发送纯 IPv4 候选（metaRTC 不支持 IPv6 / mDNS） */
+  state.pc.onicecandidate = evt => {
+    if (!evt.candidate) return;
+    const ip = (evt.candidate.candidate || '').split(' ')[4] || '';
+    if (ip.includes(':') || !/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) return;
+    publishCmd({
+      type: 'candidate',
+      candidate: evt.candidate.candidate,
+      sdpMid: evt.candidate.sdpMid,
+      sdpMLineIndex: evt.candidate.sdpMLineIndex,
+    });
+  };
+
+  state.pc.onconnectionstatechange = () => {
+    const s = state.pc.connectionState;
+    log('连接状态: ' + s, 'sys');
+    const cls = (s === 'connected') ? 'ok' : (s === 'failed' || s === 'closed') ? 'bad' : '';
+    const labels = { new:'协商中', connecting:'连接中', connected:'已连接',
+                     disconnected:'已断开', failed:'连接失败', closed:'已关闭' };
+    setBadge('webrtcBadge', labels[s] || s, cls);
+    if (s === 'connected') {
+      if (_p2pTimeoutTimer) { clearTimeout(_p2pTimeoutTimer); _p2pTimeoutTimer = null; }
+      $('codecLabel').textContent = $('videoCodec').value.toUpperCase();
+      startStatsTimer();
+      if (_relayAllowed) log('当前连接使用 TURN 中继（P2P 直连不可达）', 'sys');
+      else log('当前连接为 P2P 直连', 'sys');
+    }
+    if (s === 'failed' || s === 'closed') {
+      stopStatsTimer();
+      /* P2P 直连失败 → 仅当勾选"中继"才允许中继并自动重试 */
+      if (!_relayAllowed && _relayEnabled) {
+        log('P2P 直连失败，降级到 TURN 中继重试…', 'sys');
+        _relayAllowed = true;
+        setTimeout(() => {
+          if (state.pc) {
+            try { state.pc.close(); } catch (_) {}
+            state.pc = null;
+          }
+          startWebrtc().catch(e => log('降级重连失败: ' + e.message, 'sys'));
+        }, 800);
+      }
+    }
+  };
+
+  state.pc.onicegatheringstatechange  = () => log('ICE 收集状态: ' + state.pc.iceGatheringState,  'sys');
+  state.pc.oniceconnectionstatechange = () => log('ICE 连接状态: ' + state.pc.iceConnectionState, 'sys');
+
+  const offer = await state.pc.createOffer();
+  await state.pc.setLocalDescription(offer);
+  publishCmd({ type: 'offer', sdp: offer.sdp, video_codec: _effectiveCodec });
+  setBadge('webrtcBadge', '已发送 Offer', '');
+  $('speakerBtn').disabled = false;
+  $('intercomBtn').disabled = false;
+  $('intercomStatus').textContent = '连接中 · 扬声器/麦克风均已关闭，点击按钮手动开启';
+}
+
+/* ── 停止 WebRTC ── */
+function stopWebrtc() {
+  stopStatsTimer();
+  if (_p2pTimeoutTimer) { clearTimeout(_p2pTimeoutTimer); _p2pTimeoutTimer = null; }
+  _relayAllowed = false;   /* 下次开始回到 P2P 优先 */
+  if (_micStream) { _micStream.getTracks().forEach(t => t.stop()); _micStream = null; }
+  if (_remoteAudioEl) { _remoteAudioEl.srcObject = null; }
+  if (state.pc) { state.pc.close(); state.pc = null; }
+  _remoteDescReady = false;
+  _pendingCandidates = [];
+  _audioSender = null;
+
+  publishCmd({ type: 'bye' });
+
+  $('remoteVideo').srcObject = null;
+  $('videoPlaceholder').classList.remove('hidden');
+  $('videoWrap').classList.remove('playing');
+  $('liveBadge').classList.remove('on');
+  setBadge('webrtcBadge', 'WebRTC 待机', '');
+  $('startBtn').disabled = false;
+  $('stopBtn').disabled  = true;
+  $('speakerBtn').disabled = true;
+  $('speakerBtn').textContent = '🔈 扬声器';
+  $('speakerBtn').className = '';
+  if (_remoteAudioEl) { try { _remoteAudioEl.pause(); } catch(_){} _remoteAudioEl.srcObject = null; }
+  $('intercomBtn').disabled = true;
+  $('intercomBtn').textContent = '🎤 麦克风';
+  $('intercomBtn').className = '';
+  $('intercomIcon').className = 'intercom-icon';
+  $('intercomStatus').textContent = '未开启 · 需先建立连接';
+  $('iceTypeLabel').textContent = 'ICE: —';
+  $('codecLabel').textContent  = '—';
+  $('resLabel').textContent    = '—';
+  $('vIceType').textContent = '—';
+  $('vIceType').className   = 'val';
+  log('WebRTC 已关闭', 'sys');
+}
+
+/* ── 对讲 ── */
+async function toggleIntercom() {
+  if (!state.pc || !_audioSender) { log('请先建立 WebRTC 连接', 'sys'); return; }
+
+  if (_micStream) {
+    _micStream.getTracks().forEach(t => t.stop());
+    _micStream = null;
+    try { await _audioSender.replaceTrack(null); } catch (_) {}
+    publishCmd({ type: 'intercom', action: 'stop' });
+    $('intercomBtn').textContent = '🎤 麦克风';
+    $('intercomBtn').className   = '';
+    $('intercomIcon').className  = 'intercom-icon';
+    $('intercomStatus').textContent = '麦克风已关闭';
+    log('麦克风已停止', 'sys');
+  } else {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      const hint = window.isSecureContext
+        ? '浏览器不支持 getUserMedia，无法访问麦克风。'
+        : '麦克风需要 HTTPS。请在 Chrome 打开 chrome://flags/#unsafely-treat-insecure-origin-as-secure 将设备 IP 设为安全源，或改用 HTTPS 访问。';
+      log('麦克风不可用: ' + hint, 'sys');
+      return;
+    }
+    try {
+      _micStream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true,
+                 sampleRate: 8000, channelCount: 1 },
+        video: false,
+      });
+      await _audioSender.replaceTrack(_micStream.getAudioTracks()[0]);
+      publishCmd({ type: 'intercom', action: 'start' });
+      $('intercomBtn').textContent = '🔴 停止麦克风';
+      $('intercomBtn').className   = 'intercom-active';
+      $('intercomIcon').className  = 'intercom-icon active';
+      $('intercomStatus').textContent = '麦克风已开启（对讲中）';
+      log('麦克风已开启', 'sys');
+    } catch (e) {
+      let msg = '麦克风访问失败: ' + e.message;
+      if (e.name === 'NotAllowedError' || e.name === 'PermissionDeniedError') {
+        msg = !window.isSecureContext
+          ? '麦克风被拒绝（HTTP 非安全源）。请在 Chrome 打开 chrome://flags/#unsafely-treat-insecure-origin-as-secure 将设备 IP 设为安全源，或改用 HTTPS 访问。'
+          : '麦克风权限被拒绝，请在浏览器地址栏的图标处重新允许。';
+      } else if (e.name === 'NotFoundError' || e.name === 'DevicesNotFoundError') {
+        msg = '未找到麦克风设备。';
+      }
+      log(msg, 'sys');
+    }
+  }
+}
+
+/* ── 扬声器 ── */
+function toggleSpeaker() {
+  if (!_remoteAudioEl) return;
+  if (_remoteAudioEl.paused || !_remoteAudioEl.srcObject) {
+    if (!_remoteAudioEl.srcObject) { log('尚未收到音频流，请等待连接建立', 'sys'); return; }
+    _remoteAudioEl.play()
+      .then(() => {
+        $('speakerBtn').textContent = '🔇 关闭扬声器';
+        $('speakerBtn').className = 'intercom-active';
+        log('扬声器已开启', 'sys');
+      })
+      .catch(e => log('扬声器启动失败: ' + e.message, 'sys'));
+  } else {
+    _remoteAudioEl.pause();
+    $('speakerBtn').textContent = '🔈 扬声器';
+    $('speakerBtn').className = '';
+    log('扬声器已关闭', 'sys');
+  }
+}
+
+/* ── 按钮绑定 ── */
+$('connectBtn').addEventListener('click', connectMqtt);
+$('disconnectBtn').addEventListener('click', () => { if (state.client) state.client.end(true); });
+$('startBtn').addEventListener('click', () => startWebrtc().catch(e => log('启动错误: ' + e.message, 'sys')));
+$('stopBtn').addEventListener('click', stopWebrtc);
+
+/* ── 编码格式热切换: 下拉变化时, 若已连接则自动停-改-启 ── */
+$('videoCodec').addEventListener('change', async () => {
+  saveSettings();
+  if (!state.pc) return; /* 未连接, 仅保存选择 */
+  log('切换视频编码 → ' + $('videoCodec').value.toUpperCase() + '，正在重连…', 'sys');
+  setBadge('webrtcBadge', '切换编码中', '');
+  try {
+    stopWebrtc();
+    /* 等待后端编码器排空 (StopRecvPic + drain ≈ 500ms) 再重新协商 */
+    await new Promise(r => setTimeout(r, 800));
+    await startWebrtc();
+  } catch (e) {
+    log('编码切换失败: ' + e.message, 'sys');
+  }
+});
+$('speakerBtn').addEventListener('click', toggleSpeaker);
+$('intercomBtn').addEventListener('click', () => toggleIntercom().catch(e => log('对讲错误: ' + e.message, 'sys')));
+$('copyLogBtn').addEventListener('click', copyLogs);
+$('clearLogBtn').addEventListener('click', () => { $('eventLog').innerHTML = ''; });
+$('sendCustomBtn').addEventListener('click', () => publishCmd($('customJson').value));
+$('deviceId').addEventListener('input', updateTopics);
+$('provisionBtn').addEventListener('click', () => {
+  if (confirm('将对设备发送 provision 命令，设备将开启摄像头扫码 WiFi 配网流程（默认超时 120s）。确认？'))
+    publishCmd({ type: 'provision' });
+});
+$('factoryResetBtn').addEventListener('click', () => {
+  if (confirm('恢复出厂将清空 WiFi 配置并重设所有设置，设备将重启！确认？'))
+    publishCmd({ type: 'factory_reset', confirm: true });
+});
+/* ── LED 控制 ── */
+$('ledOnBtn').addEventListener('click',    () => publishCmd({ type: 'led', state: 'on' }));
+$('ledOffBtn').addEventListener('click',   () => publishCmd({ type: 'led', state: 'off' }));
+$('ledToggleBtn').addEventListener('click',() => publishCmd({ type: 'led', state: 'toggle' }));
+/* ── 功能开关（update_config 即时生效，部分需重启） ── */
+$('osdOnBtn').addEventListener('click',    () => publishCmd({ type: 'update_config', osd_enabled: true }));
+$('osdOffBtn').addEventListener('click',   () => publishCmd({ type: 'update_config', osd_enabled: false }));
+$('autoirOnBtn').addEventListener('click', () => publishCmd({ type: 'update_config', autoir_enabled: true }));
+$('autoirOffBtn').addEventListener('click',() => publishCmd({ type: 'update_config', autoir_enabled: false }));
+$('audioOnBtn').addEventListener('click',  () => publishCmd({ type: 'update_config', audio_enabled: true }));
+$('audioOffBtn').addEventListener('click', () => publishCmd({ type: 'update_config', audio_enabled: false }));
+document.querySelectorAll('[data-command]').forEach(btn => {
+  btn.addEventListener('click', () => publishCmd({ type: btn.dataset.command }));
+});
+
+/* ── 手机端卡片折叠（点击标题展开/收起） ── */
+(function initCardFold() {
+  const isNarrow = window.matchMedia && window.matchMedia('(max-width: 900px)').matches;
+  const cards = document.querySelectorAll('.layout > div:first-child > .card');
+  cards.forEach((card, idx) => {
+    const title = card.querySelector(':scope > .card-title');
+    if (!title) return;
+    /* 折叠箭头 */
+    const arrow = document.createElement('span');
+    arrow.className = 'fold-arrow';
+    arrow.textContent = '▾';
+    title.appendChild(arrow);
+    title.style.cursor = 'pointer';
+    title.addEventListener('click', () => {
+      card.classList.toggle('collapsed');
+      if (title.scrollIntoView && !card.classList.contains('collapsed')) {
+        /* 展开时滚到卡片顶部 */
+        try { title.scrollIntoView({ block: 'nearest' }); } catch (_) {}
+      }
+    });
+    /* 手机端默认折叠非关键卡片：保留 0(MQTT) 和 1(ICE) 展开，其余折叠 */
+    if (isNarrow && idx >= 2) card.classList.add('collapsed');
+  });
+})();
+
+loadSettings();
+log('调试台已就绪', 'sys');
+
+/* ── 页面关闭 / 刷新时停止播放并通知设备 ── */
+function handlePageLeave() {
+  if (state.pc) {
+    /* sendBeacon 保证在页面卸载期间也能投递，不依赖异步回调 */
+    if (state.client && state.client.connected && state.cmdTopic) {
+      try { state.client.publish(state.cmdTopic, JSON.stringify({ type: 'bye' }), { qos: 0 }); } catch (_) {}
+    }
+    try { state.pc.close(); } catch (_) {}
+    state.pc = null;
+  }
+  if (state.client) { try { state.client.end(true); } catch (_) {} }
+}
+window.addEventListener('beforeunload', handlePageLeave);
+
+/* ── 标签页切入后台（部分浏览器会挂起 WebRTC）─ 连接断开时自动清理 UI ── */
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden || !state.pc) return;
+  /* 仅监听：若 PC 已进入 failed/closed 状态则清理 */
+  const s = state.pc.connectionState;
+  if (s === 'failed' || s === 'closed') stopWebrtc();
+});
+</script>
+</body>
+</html>

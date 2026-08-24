@@ -1,0 +1,111 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>后端 WS 转发链路测试</title>
+<style>
+  body { font-family: system-ui; background: #0b1220; color: #e2e8f0; padding: 20px; }
+  .card { background: #141d30; border: 1px solid #26334a; border-radius: 12px; padding: 16px; max-width: 600px; margin: 10px auto; }
+  video { width: 100%; border-radius: 10px; background: #000; display: none; }
+  button { padding: 10px 20px; border-radius: 8px; border: none; background: #2f9dff; color: #fff; font-size: 14px; cursor: pointer; }
+  .status { margin-top: 10px; font-size: 13px; color: #8aa0b8; min-height: 18px; }
+  .log { font-family: monospace; font-size: 11px; color: #7dd3fc; white-space: pre-wrap; word-break: break-all; max-height: 300px; overflow-y: auto; background: #0b1220; border: 1px solid #26334a; border-radius: 8px; padding: 10px; margin-top: 10px; }
+</style>
+</head>
+<body>
+<div class="card">
+  <h3>后端 WS 转发链路测试（对比 HTML 直连 EMQX）</h3>
+  <div class="field"><label>后端 WS 地址</label><input id="wsUrl" value="ws://service.app.h5code.store:2346" style="width:100%;padding:8px;border-radius:6px;border:1px solid #26334a;background:#0b1220;color:#fff"></div>
+  <div class="field"><label>房间号</label><input id="room" value="DDY_3CDC7593854E" style="width:100%;padding:8px;border-radius:6px;border:1px solid #26334a;background:#0b1220;color:#fff"></div>
+  <button id="btnConnect">连接并播放</button>
+  <div id="status" class="status"></div>
+  <video id="video" autoplay playsinline muted></video>
+  <div id="log" class="log"></div>
+</div>
+<script>
+const $ = id => document.getElementById(id);
+const log = (msg) => { const el = $('log'); el.textContent += msg + '\n'; el.scrollTop = el.scrollHeight; };
+const setStatus = (msg, cls) => { $('status').textContent = msg; };
+
+let ws = null, pc = null, room = '', pendingCandidates = [], remoteReady = false;
+const ICE_SERVERS = [
+  { urls: 'stun:1.15.105.86:3478' },
+  { urls: 'turn:1.15.105.86:3478', username: 'admin', credential: '123456' }
+];
+
+function send(msg) { ws.send(JSON.stringify(msg)); }
+
+function handleSignal(msg) {
+  log('收到信令: ' + JSON.stringify(msg).substring(0, 200));
+  const type = msg.type;
+  if (type === 'offer') {
+    if (pc && (pc.signalingState !== 'stable' || pc.remoteDescription)) { log('忽略重复 offer'); return; }
+    if (!pc) setupPeer();
+    pc.setRemoteDescription({ type: 'offer', sdp: msg.sdp })
+      .then(async () => {
+        remoteReady = true;
+        for (const c of pendingCandidates.splice(0)) await pc.addIceCandidate(c);
+        const answer = await pc.createAnswer();
+        await pc.setLocalDescription(answer);
+        send({ type: 'webrtc', device: room, msg: { type: 'answer', sdp: pc.localDescription.sdp } });
+        log('已回 answer');
+      })
+      .catch(e => setStatus('offer 处理失败: ' + e.message));
+  } else if (type === 'candidate' && msg.candidate) {
+    const c = { candidate: msg.candidate, sdpMid: '0', sdpMLineIndex: 0 };
+    if (!pc || !remoteReady) pendingCandidates.push(c);
+    else pc.addIceCandidate(c).catch(e => log('candidate 失败: ' + e.message));
+  }
+}
+
+function setupPeer() {
+  pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+  window.pc = pc;
+  pc.ontrack = (ev) => {
+    setStatus('音视频流已到达!');
+    $('video').style.display = 'block';
+    $('video').srcObject = ev.streams[0];
+    $('video').play().catch(() => {});
+  };
+  pc.onicecandidate = (ev) => {
+    if (ev.candidate) {
+      send({ type: 'webrtc', device: room, msg: { type: 'candidate', candidate: ev.candidate.candidate } });
+      log('发送 candidate: ' + ev.candidate.candidate.substring(0, 60));
+    }
+  };
+  pc.onconnectionstatechange = () => {
+    setStatus('连接状态: ' + pc.connectionState);
+    log('connectionState: ' + pc.connectionState);
+  };
+}
+
+async function connect() {
+  room = $('room').value.trim();
+  const wsUrl = $('wsUrl').value.trim();
+  log('连接后端 WS: ' + wsUrl);
+  ws = new WebSocket(wsUrl);
+  ws.onopen = () => {
+    log('WS 已连接，发送 test bind U1（免 token，不踢登录）');
+    send({ type: 'test', key: 'U1' });
+    setTimeout(() => {
+      log('发送 join: ' + room);
+      send({ type: 'webrtc', device: room, msg: { type: 'join' } });
+    }, 500);
+  };
+  ws.onmessage = (e) => {
+    let obj; try { obj = JSON.parse(e.data); } catch (err) { log('bad json: ' + e.data); return; }
+    if (obj.type === 'webrtc_signal') {
+      handleSignal(obj.msg);
+    } else {
+      log('WS <- ' + JSON.stringify(obj).substring(0, 150));
+    }
+  };
+  ws.onclose = () => log('WS 关闭');
+  ws.onerror = (e) => log('WS 错误');
+}
+
+$('btnConnect').onclick = connect;
+</script>
+</body>
+</html>

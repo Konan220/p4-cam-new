@@ -1,0 +1,734 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>ESP32-P4 WebRTC Camera</title>
+<style>
+  :root {
+    --bg: #0b1220; --card: #141d30; --border: #26334a; --text: #e2e8f0; --sub: #8aa0b8;
+    --accent: #2f9dff; --green: #34d399; --red: #f87171; --input-bg: #0b1220;
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text);
+         display: flex; flex-direction: column; align-items: center; min-height: 100vh; padding: 28px 16px 40px; }
+  h1 { font-size: 22px; margin-bottom: 22px; color: var(--accent); letter-spacing: .5px; font-weight: 700; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 16px; padding: 22px;
+          width: 100%; max-width: 560px; margin-bottom: 20px; box-shadow: 0 10px 30px rgba(0,0,0,.35); }
+  .field { margin-bottom: 15px; }
+  .field > label { display: block; font-size: 12px; margin-bottom: 6px; color: var(--sub);
+                   font-weight: 600; letter-spacing: .4px; text-transform: uppercase; }
+  .field input[type=text] { width: 100%; padding: 11px 13px; border-radius: 10px; border: 1px solid var(--border);
+          background: var(--input-bg); color: var(--text); font-size: 14px; outline: none; transition: border-color .15s; }
+  .field input[type=text]:focus { border-color: var(--accent); }
+  .row { display: flex; gap: 10px; margin-bottom: 18px; }
+  .btn { padding: 10px 22px; border: none; border-radius: 10px; font-size: 14px; font-weight: 600; cursor: pointer;
+         background: var(--accent); color: #fff; transition: opacity .15s, transform .06s, background .15s; }
+  .btn:hover:not(:disabled) { opacity: .88; }
+  .btn:active:not(:disabled) { transform: scale(.96); }
+  .btn:disabled { background: #334155; cursor: not-allowed; opacity: .55; }
+  .btn.stop { background: #dc2626; }
+  /* 分段控件 (传输模式) */
+  .seg { display: flex; background: var(--input-bg); border: 1px solid var(--border);
+         border-radius: 10px; padding: 3px; gap: 3px; }
+  .seg input { display: none; }
+  .seg label { flex: 1; text-align: center; padding: 9px 8px; border-radius: 8px; font-size: 13px;
+               color: var(--sub); cursor: pointer; user-select: none; transition: all .15s; }
+  .seg input:checked + label { background: var(--accent); color: #fff; font-weight: 600; }
+  /* 开关 (夜视模式) */
+  .switch-row { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 4px 0; }
+  .switch-title { font-size: 14px; font-weight: 600; }
+  .switch { position: relative; width: 48px; height: 27px; flex-shrink: 0; }
+  .switch input { display: none; }
+  .switch .track { position: absolute; inset: 0; background: #334155; border-radius: 999px;
+                   transition: background .2s; cursor: pointer; }
+  .switch .track::after { content: ''; position: absolute; top: 3px; left: 3px; width: 21px; height: 21px;
+                          background: #fff; border-radius: 50%; transition: transform .2s; }
+  .switch input:checked + .track { background: var(--accent); }
+  .switch input:checked + .track::after { transform: translateX(21px); }
+  .status { font-size: 13px; margin-top: 6px; color: var(--sub); min-height: 18px; }
+  .status.ok { color: var(--green); } .status.err { color: var(--red); }
+  .stats { font-size: 12px; color: #7dd3fc; margin-top: 10px; font-family: 'Cascadia Code', Consolas, monospace;
+           line-height: 1.6; background: var(--input-bg); border: 1px solid var(--border); border-radius: 10px;
+           padding: 10px 12px; min-height: 20px; word-break: break-all; }
+  .hint { font-size: 12px; color: #5b7089; margin-top: 5px; line-height: 1.5; }
+  video { width: 100%; max-width: 560px; border-radius: 14px; background: #000; border: 1px solid var(--border);
+          display: none; aspect-ratio: 16 / 9; object-fit: contain; box-shadow: 0 10px 30px rgba(0,0,0,.35); }
+  .dbg-toggle { font-size: 12px; color: var(--sub); cursor: pointer; margin-top: 14px; user-select: none; }
+  .dbg-toggle:hover { color: var(--text); }
+  #dbgPanel { display: none; background: var(--input-bg); border: 1px solid var(--border); border-radius: 10px;
+              padding: 12px; margin-top: 10px; font-size: 12px; font-family: 'Cascadia Code', Consolas, monospace;
+              color: #7dd3fc; line-height: 1.6; white-space: pre-wrap; word-break: break-all; max-height: 400px;
+              overflow-y: auto; width: 100%; max-width: 560px; }
+  #dbgPanel.show { display: block; }
+  .dbg-label { color: #94a3b8; } .dbg-val { color: #4ade80; } .dbg-warn { color: #fbbf24; } .dbg-err { color: #f87171; }
+</style>
+</head>
+<body>
+  <h1>ESP32-P4 WebRTC 实时摄像头</h1>
+
+  <div class="card">
+    <div class="field">
+      <label>房间号 (设备 ID)</label>
+      <input type="text" id="room" value="DDY_3CDC7593854E" placeholder="DDY_XXXXXXXXXXXX 或完整主题">
+      <div class="hint">可填裸 ID 或完整主题，如 device/DDY_xxx/cmd</div>
+    </div>
+    <div class="field">
+      <label>MQTT WebSocket 地址</label>
+      <input type="text" id="wsUrl" value="ws://1.15.105.86:8083/mqtt">
+    </div>
+    <div class="row">
+      <button id="btnConnect" class="btn">连接</button>
+      <button id="btnStop" class="btn stop" disabled>断开</button>
+    </div>
+    <div class="field">
+      <label>传输模式</label>
+      <div class="seg">
+        <input type="radio" name="transport" value="relay" id="tp-relay">
+        <label for="tp-relay">中继 (TURN)</label>
+        <input type="radio" name="transport" value="p2p" id="tp-p2p" checked>
+        <label for="tp-p2p">P2P 直连</label>
+      </div>
+      <div class="hint">切换传输模式会自动断开重连; P2P 按标准 ICE 自动择优 (host/srflx/relay)</div>
+    </div>
+    <div class="field switch-row">
+      <div>
+        <div class="switch-title">夜视模式</div>
+        <div class="hint">黑白画面 + 补光灯自动控制 (暗环境自动开灯)</div>
+      </div>
+      <label class="switch">
+        <input type="checkbox" id="chkNight"><span class="track"></span>
+      </label>
+    </div>
+    <div class="field switch-row">
+      <div>
+        <div class="switch-title">LED 灯</div>
+        <div class="hint">手动控制补光灯 (白光 LED, 独立于夜视模式)</div>
+      </div>
+      <label class="switch">
+        <input type="checkbox" id="chkLed"><span class="track"></span>
+      </label>
+    </div>
+    <div id="status" class="status"></div>
+    <div id="stats" class="stats">--</div>
+  </div>
+
+  <video id="video" autoplay playsinline muted controls></video>
+  <button id="btnTalk" style="display:block;margin:10px auto;padding:12px 40px;font-size:16px;border-radius:8px;border:none;background:#2563eb;color:#fff;cursor:pointer;user-select:none;touch-action:none" oncontextmenu="return false">🎤 按住对讲 (PTT)</button>
+  <button id="btnSpk" style="display:block;margin:4px auto;padding:8px 24px;font-size:14px;border-radius:8px;border:none;background:#64748b;color:#fff;cursor:pointer">🔇 扬声器: 关 (点开听设备声音)</button>
+  <div class="hint">浏览器需支持 H.264 硬解 (Chrome/Edge/Firefox 均可); 对讲需授权麦克风</div>
+  <div class="dbg-toggle" onclick="document.getElementById('dbgPanel').classList.toggle('show')">&#9654; WebRTC 调试面板</div>
+  <div id="dbgPanel"></div>
+
+  <script src="https://unpkg.com/mqtt/dist/mqtt.min.js"></script>
+  <script>
+    'use strict';
+    const $ = id => document.getElementById(id);
+    const roomEl = $('room'), wsUrlEl = $('wsUrl');
+    let video = $('video');   // 切换/断开时会重建 video 元素 (强制全新解码会话)
+    const statusEl = $('status'), btnConnect = $('btnConnect'), btnStop = $('btnStop');
+
+    // 按住对讲 (PTT): 按下启用麦克风 (track.enabled=true), 松开静音
+    const btnTalk = $('btnTalk');
+    if (btnTalk) {
+      const talkOn = () => {
+        // 用户手势 = 解锁 autoplay: 解除 video muted 以播放设备端声音
+        if (video && video.muted) video.muted = false;
+        if (window._audioStream) {
+          window._audioStream.getAudioTracks().forEach(t => t.enabled = true);
+          btnTalk.style.background = '#dc2626';
+          btnTalk.textContent = '🔴 对讲中...';
+        } else {
+          setStatus('麦克风未就绪, 无法对讲', 'err');
+        }
+      };
+      const talkOff = () => {
+        if (window._audioStream) {
+          window._audioStream.getAudioTracks().forEach(t => t.enabled = false);
+        }
+        btnTalk.style.background = '#2563eb';
+        btnTalk.textContent = '🎤 按住对讲 (PTT)';
+      };
+      btnTalk.addEventListener('mousedown', talkOn);
+      btnTalk.addEventListener('mouseup', talkOff);
+      btnTalk.addEventListener('mouseleave', talkOff);
+      btnTalk.addEventListener('touchstart', (e) => { e.preventDefault(); talkOn(); });
+      btnTalk.addEventListener('touchend', (e) => { e.preventDefault(); talkOff(); });
+      btnTalk.addEventListener('touchcancel', talkOff);
+    }
+    // 扬声器开关: 独立于 PTT, 点开即听设备声音 (autoplay 策略: 点击 = 手势, 可 unmute)
+    const btnSpk = $('btnSpk');
+    if (btnSpk) {
+      btnSpk.addEventListener('click', () => {
+        if (!video) return;
+        video.muted = !video.muted;
+        btnSpk.style.background = video.muted ? '#64748b' : '#059669';
+        btnSpk.textContent = video.muted ? '🔇 扬声器: 关 (点开听设备声音)' : '🔊 扬声器: 开';
+      });
+    }
+
+    // 重建 video 元素: 反复切换/重连后浏览器硬解器 (D3D11VA) 可能复用旧解码会话,
+    // 收到新流 SPS/PPS/IDR 也不重置 -> 解码率持续低 (绿屏)。替换元素强制创建全新解码器。
+    function resetVideo() {
+      const old = $('video');
+      if (old && old.parentNode) {
+        const clone = old.cloneNode(false);   // 复制 id/autoplay/playsinline 等属性
+        old.parentNode.replaceChild(clone, old);
+        video = clone;
+        video.style.display = 'none';
+      }
+    }
+
+    let mqttClient = null;
+    let pc = null;
+    let pendingCandidates = [];
+    let remoteDescriptionReady = false;
+    let reconnectTimer = null;
+    let offerReceived = false;   // 收到设备 offer 标志 (join 超时重发用)
+    let joinTimer = null;        // join 超时重发定时器
+    let joinRetries = 0;         // join 重发次数
+    let pcRetryCount = 0;        // WebRTC 连接失败自动重连计数
+    let currentRoom = null;      // connect() 归一化后的房间号, 所有发布主题统一用它
+
+    // 统一生成下发主题 device/{room}/cmd (2026-08-24 由 webrtc/{room}/to_dev 迁移):
+    // 优先用 connect 时归一化的房间号.
+    // 用户可能填了完整主题 (device/Device_xxx/cmd), 若直接拼 roomEl.value 会得到
+    // device/device/Device_xxx/cmd/cmd 的错误主题 -> 设备收不到 candidate/answer.
+    function devTopic() {
+      return 'device/' + (currentRoom || normalizeRoom(roomEl.value)) + '/cmd';
+    }
+
+    const ICE_SERVERS = [
+      { urls: 'stun:1.15.105.86:3478' },
+      { urls: 'turn:1.15.105.86:3478', username: 'admin', credential: '123456' }
+    ];
+
+    function setStatus(msg, cls) {
+      statusEl.textContent = msg;
+      statusEl.className = 'status' + (cls ? ' ' + cls : '');
+    }
+
+    // 周期性显示帧率/丢包/延迟统计 (1 秒刷新)
+    // 解码率监控 (自愈): 反复开关/切换后浏览器解码状态累积退化 -> 解码率持续低 (绿屏/马赛克).
+    // 注意: 累计解码率 (framesDecoded/framesReceived) 有滞后, 切换后新流帧数未积累时仍显示高值,
+    // 掩盖真实问题. 用"瞬时解码率" (近 1 秒增量帧比) 判断, 连接建立后若持续 <60% 连续 4 秒
+    // 自动刷新页面恢复干净状态 (5 分钟内只自动刷新一次).
+    let lowDrCount = 0;
+    let prevFrames = null;   // 瞬时解码率: 上一采样点的 framesReceived/framesDecoded
+    let connGraceTs = 0;     // 连接建立时刻: 前 15s 宽限期 (设备端连接瞬间 send 阻塞 2.8~8s,
+                             // 首帧延迟期间解码率为 0, 宽限期内不判定降级, 避免误降级重连风暴)
+    const lastAutoReload = () => parseInt(sessionStorage.getItem('autoReloadTs') || '0', 10);
+    setInterval(async () => {
+      try {
+        if (!window.__getStats) return;
+        const s = await window.__getStats();
+        const j = JSON.parse(s);
+        if (j.video) {
+          const fps = j.video.fps != null ? j.video.fps : 0;
+          const fr = j.video.framesReceived || 0;
+          const fd = j.video.framesDecoded || 0;
+          // 瞬时解码率 (近 1 秒增量帧比)
+          let instDr = '-';
+          if (prevFrames && fr > prevFrames.recv) {
+            const dRecv = fr - prevFrames.recv;
+            const dDec = fd - prevFrames.dec;
+            if (dRecv > 0) instDr = (dDec / dRecv * 100).toFixed(0) + '%';
+          }
+          prevFrames = { recv: fr, dec: fd };
+          const el = $('stats');
+          el.textContent = 'fps: ' + fps.toFixed(1) +
+            ' | ' + (video.videoWidth || '-') + 'x' + (video.videoHeight || '-') +
+            ' | 丢包: ' + j.video.lost +
+            ' | nack: ' + j.video.nack +
+            ' | 解码率: ' + (j.video.decodeRate || '-') + '(实时' + instDr + ')' +
+            ' | rtt: ' + (j.rtt ? (j.rtt * 1000).toFixed(0) : '-') + 'ms' +
+            (j.video.framesDecoded ? ' | 解码帧: ' + j.video.framesDecoded : '');
+
+          // 解码率自愈监控 (仅连接已建立时; 用瞬时解码率判断真实画面质量)
+          // 对齐 demo: P2P 质量差 (NAT hairpin 丢包/参考链断) 先自动降级中继, 中继也差才刷新
+          const drInst = parseFloat(instDr);
+          if (!isNaN(drInst) && j.pcState === 'connected') {
+            // 宽限期: 连接建立后 15s 内不判定降级 (设备首帧延迟)
+            if (connGraceTs === 0) connGraceTs = Date.now();
+            if (Date.now() - connGraceTs < 15 * 1000) { lowDrCount = 0; }
+            else if (drInst < 60) {
+              lowDrCount++;
+              if (lowDrCount >= 4 && Date.now() - lastAutoReload() > 5 * 60 * 1000) {
+                const mode = document.querySelector('input[name="transport"]:checked')?.value || 'p2p';
+                if (mode === 'p2p') {
+                  sessionStorage.setItem('autoReloadTs', String(Date.now()));
+                  setStatus('P2P 解码率持续过低, 自动降级到中继...', 'err');
+                  const relayRadio = document.getElementById('tp-relay');
+                  if (relayRadio) {
+                    relayRadio.checked = true;
+                    relayRadio.dispatchEvent(new Event('change', { bubbles: true }));
+                  }
+                } else {
+                  sessionStorage.setItem('autoReloadTs', String(Date.now()));
+                  setStatus('中继解码率持续过低, 自动刷新恢复...', 'err');
+                  setTimeout(() => location.reload(), 500);
+                }
+              }
+            } else {
+              lowDrCount = 0;
+            }
+          } else {
+            lowDrCount = 0;
+          }
+        }
+      } catch (e) {}
+    }, 1000);
+
+    // 房间号容错: 允许填裸 ID (Device_xxx) 或完整主题 (device/Device_xxx/cmd), 统一提取房间号
+    function normalizeRoom(raw) {
+      let r = (raw || '').trim();
+      if (r.startsWith('device/')) r = r.slice('device/'.length);
+      else if (r.startsWith('webrtc/')) r = r.slice('webrtc/'.length);   // 兼容旧格式
+      r = r.replace(/\/(cmd|event|to_dev|to_web)$/, '');
+      r = r.replace(/\/$/, '');
+      return r;
+    }
+
+    // 夜视模式: 发 {"type":"night","enable":bool} 到设备 (MQTT 信令通道, 无需 WebRTC 连接)
+    // 设备侧: 黑白画面 (饱和度=0) + 补光灯主动控制 (检测环境光, 暗自动开灯)
+    $('chkNight').addEventListener('change', function () {
+      pub(devTopic(), { type: 'night', enable: this.checked });
+      setStatus(this.checked ? '已开启夜视模式 (黑白+自动补光灯)' : '已关闭夜视模式', 'ok');
+    });
+
+    // LED 灯开关: 发 {"type":"led","enable":bool} 到设备 (仅手动控制补光灯 GPIO23,
+    // 不进入夜视/不改 ISP, 手动优先于夜视自动补光)
+    $('chkLed').addEventListener('change', function () {
+      pub(devTopic(), { type: 'led', enable: this.checked });
+      setStatus(this.checked ? '已开启 LED 补光灯' : '已关闭 LED 补光灯', 'ok');
+    });
+
+    // 传输模式选择由 setupPeer 读取: relay=iceTransportPolicy 'relay' / p2p='all'
+
+    function pub(topic, obj) {
+      const json = JSON.stringify(obj);
+      const ok = !!(mqttClient && mqttClient.connected);
+      console.log('[MQTT] publish ->', topic, json, ok ? '[CONNECTED]' : '[NOT CONNECTED]');
+      if (ok) {
+        mqttClient.publish(topic, json, { qos: 1 });
+      } else {
+        console.error('[MQTT] drop publish: client not connected');
+        setStatus('MQTT 未连接，无法发送 join', 'err');
+      }
+    }
+
+    function setupPeer() {
+      // 传输模式: relay=强制中继(TURN) / p2p=标准 ICE 'all' (host/srflx/relay 自动择优)
+      const transMode = document.querySelector('input[name="transport"]:checked')?.value || 'p2p';
+      const icePolicy = transMode === 'p2p' ? 'all' : 'relay';
+      pc = new RTCPeerConnection({ iceServers: ICE_SERVERS, iceTransportPolicy: icePolicy });
+      remoteDescriptionReady = false;
+      window.pc = pc; // 调试: 暴露 pc 供外部检查
+      pc._transportMode = transMode;
+      pc.ontrack = (ev) => {
+        setStatus('音视频流已到达', 'ok');
+        video.style.display = 'block';
+        video.srcObject = ev.streams[0];
+        // 首帧加速: playoutDelayHint=0 低延迟模式 (jitter buffer 不攒帧, 首帧立即渲染)
+        try { video.playoutDelayHint = 0; } catch (e) {}
+        // 显式播放: 页面自动连接(无用户手势)时确保 muted autoplay 生效
+        video.play().then(() => {}).catch(() => {});
+      };
+      // 双向对讲: 麦克风流已由 connect() 初始化 (用户手势授权), 这里只负责加轨道
+      if (window._audioStream) {
+        window._audioStream.getAudioTracks().forEach(t => pc.addTrack(t, window._audioStream));
+      }
+      pc.onicecandidate = (ev) => {
+        if (ev.candidate) {
+          // 通用方法: 直接把候选发给设备 (esp_peer 会忽略无法解析的 mDNS host)
+          pub(devTopic(), { type: 'candidate', candidate: ev.candidate.candidate });
+        }
+      };
+      pc.onconnectionstatechange = () => {
+        setStatus('连接状态: ' + pc.connectionState, pc.connectionState === 'connected' ? 'ok' : '');
+        if (pc.connectionState === 'connected') {
+          pcRetryCount = 0;
+          offerReceived = true;
+        } else if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
+          // 连接失败: 清理后重新 join (设备端已支持已连接时先断开旧连接再重建)
+          if (pcRetryCount++ < 6) {
+            setStatus('连接失败, 3 秒后自动重连...', 'err');
+            if (reconnectTimer) clearTimeout(reconnectTimer);
+            reconnectTimer = setTimeout(() => {
+              reconnectTimer = null;
+              if (pc) { try { pc.close(); } catch (e) {} pc = null; }
+              video.style.display = 'none';
+              video.srcObject = null;
+              offerReceived = false;
+              pub(devTopic(), { type: 'join' });
+            }, 3000);
+          }
+        }
+      };
+    }
+
+    function handleSignal(msg) {
+      const type = msg.type;
+      if (type === 'offer') {
+        // 收到 offer 即停止 join 超时重发
+        offerReceived = true;
+        if (joinTimer) { clearInterval(joinTimer); joinTimer = null; }
+        // 设备每 5 秒会重发同一个 offer, 忽略已处理/协商中的重复 offer
+        if (pc && (pc.signalingState !== 'stable' || pc.remoteDescription)) {
+          return;
+        }
+        if (!pc) setupPeer();
+        // 通用方法: 直接使用设备发来的 SDP (esp_peer 会忽略无法解析的 mDNS host)
+        pc.setRemoteDescription({ type: 'offer', sdp: msg.sdp })
+          .then(async () => {
+            remoteDescriptionReady = true;
+            for (const candidate of pendingCandidates.splice(0)) {
+              await pc.addIceCandidate(candidate);
+            }
+            return pc.createAnswer();
+          })
+          .then(async answer => {
+            await pc.setLocalDescription(answer);
+            pub(devTopic(), { type: 'answer', sdp: pc.localDescription.sdp });
+          })
+          .catch(e => setStatus('处理 offer 失败: ' + e.message, 'err'));
+      } else if (type === 'answer' && pc) {
+        pc.setRemoteDescription({ type: 'answer', sdp: msg.sdp })
+          .catch(e => setStatus('处理 answer 失败: ' + e.message, 'err'));
+      } else if (type === 'candidate' && msg.candidate) {
+        const candidate = { candidate: msg.candidate, sdpMid: '0', sdpMLineIndex: 0 };
+        if (!pc || !remoteDescriptionReady) {
+          pendingCandidates.push(candidate);
+          return;
+        }
+        pc.addIceCandidate(candidate)
+          .catch(e => console.warn('[ICE] add candidate failed:', e.message));
+      }
+    }
+
+    async function connect() {
+      // 防重: 页面加载自动连接后, 手动再点"连接"不重复建连
+      if (mqttClient && mqttClient.connected) {
+        setStatus('已连接 (可点断开后重连)', 'ok');
+        return;
+      }
+      // ⚠️ 双向对讲: 点播放 = 用户手势, 先申请麦克风权限并建立本地音频流,
+      // 确保后续 createAnswer 时音频轨道已加入 (SDP 才能 sendrecv, 否则 recvonly
+      // 浏览器不发音频 -> 对讲不通). 失败则仅视频 (对讲按钮提示不可用).
+      if (!window._audioStream && navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
+        try {
+          const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+          window._audioStream = stream;
+          stream.getAudioTracks().forEach(t => t.enabled = false);   // 默认静音 (PTT)
+          console.log('[AUDIO] mic ready');
+        } catch (e) {
+          console.log('[AUDIO] mic unavailable:', e.message);
+          setStatus('麦克风不可用 (仅视频, 对讲关闭)', 'err');
+        }
+      }
+      // 存在旧客户端但未连接 (断线重连中): 先清理再新建, 避免双连接/泄漏
+      if (mqttClient) { try { mqttClient.end(true); } catch (e) {} mqttClient = null; }
+      const room = normalizeRoom(roomEl.value);
+      if (!room) { setStatus('请输入房间号', 'err'); return; }
+      console.log('[APP] normalized room =', room);
+      currentRoom = room;
+      pendingCandidates = [];
+      remoteDescriptionReady = false;
+
+
+      btnConnect.disabled = true;
+      setStatus('正在连接 MQTT...');
+
+      const ws = wsUrlEl.value.trim();
+      console.log('[MQTT] connecting to', ws, 'room =', room);
+      mqttClient = mqtt.connect(ws, {
+        clientId: 'web_' + Math.random().toString(16).slice(2, 10),
+        // broker (EMQX) 强制要求 WebSocket 子协议 mqtt, 否则握手 400 拒绝
+        protocols: ['mqtt'],
+        reconnectPeriod: 3000,
+        connectTimeout: 8000,
+        // LWT (对齐 demo web/index.html): 浏览器任何方式断开 (刷新/关闭/断网) 时,
+        // broker 自动向设备发 bye, 让设备端及时清理连接, 避免旧连接残留
+        // 导致后续 join 复用旧 pc/SRTP 密钥 -> 解码失败绿屏
+        will: {
+          topic: devTopic(),
+          payload: JSON.stringify({ type: 'bye' }),
+          qos: 1,
+          retain: false
+        }
+      });
+
+      mqttClient.on('connect', () => {
+        console.log('[MQTT] connected OK');
+        const subTopic = 'device/' + room + '/event';
+        mqttClient.subscribe(subTopic, { qos: 1 }, (err) => {
+          if (err) return;
+          offerReceived = false;
+          joinRetries = 0;
+          const sendJoinAfterSubscribe = () => pub(devTopic(), { type: 'join' });
+          sendJoinAfterSubscribe();
+          if (joinTimer) clearInterval(joinTimer);
+          joinTimer = setInterval(() => {
+            if (offerReceived) { clearInterval(joinTimer); joinTimer = null; return; }
+            if (joinRetries++ >= 5) { clearInterval(joinTimer); joinTimer = null; return; }
+            sendJoinAfterSubscribe();
+          }, 8000);
+          console.log('[MQTT] subscribe', subTopic, err ? '[FAIL] ' + err : '[OK]');
+          if (err) setStatus('订阅失败: ' + err, 'err');
+        });
+        setStatus('MQTT 已连接，请求设备 offer...', 'ok');
+        btnStop.disabled = false;
+        // 浏览器主动请求加入: 设备收到 join 后生成并发送 offer
+        // 设备未就绪(重启中)时 join 会丢失 -> 8 秒未收到 offer 则重发 (最多 5 次)
+        // 设备端已支持已连接时收到 join 先断开旧连接再重建, 重发安全
+        offerReceived = false;
+        joinRetries = 0;
+        /* join is sent from the subscribe callback above */
+        if (joinTimer) clearInterval(joinTimer);
+        if (false) joinTimer = setInterval(() => {
+          if (offerReceived) { clearInterval(joinTimer); joinTimer = null; return; }
+          if (joinRetries++ >= 5) {
+            clearInterval(joinTimer); joinTimer = null;
+            setStatus('设备未响应, 请确认设备已开机并连接网络', 'err');
+            return;
+          }
+          pub(devTopic(), { type: 'join' });
+        }, 8000);
+      });
+
+      mqttClient.on('message', (topic, payload) => {
+        console.log('[MQTT] recv <-', topic, payload.toString());
+        try { handleSignal(JSON.parse(payload.toString())); }
+        catch (e) { console.error('bad signal', e); }
+      });
+
+      mqttClient.on('reconnect', () => console.log('[MQTT] reconnecting...'));
+      mqttClient.on('offline', () => console.log('[MQTT] offline'));
+
+      mqttClient.on('error', (e) => {
+        console.error('[MQTT] error:', e.message);
+        setStatus('MQTT 错误: ' + e.message, 'err');
+      });
+
+      mqttClient.on('close', () => {
+        console.log('[MQTT] close');
+        setStatus('MQTT 已断开');
+      });
+    }
+
+    function disconnect() {
+      const doCleanup = function () {
+        if (pc) { try { pc.close(); } catch (e) {} pc = null; }
+        if (joinTimer) { clearInterval(joinTimer); joinTimer = null; }
+        if (mqttClient) { try { mqttClient.end(true); } catch (e) {} mqttClient = null; }
+        resetVideo();   // 重建元素, 彻底重置解码会话
+        btnConnect.disabled = false;
+        btnStop.disabled = true;
+        setStatus('已断开');
+      };
+      // 先通知设备断开 (发 bye), 等 PUBACK 确认发送后再断 MQTT,
+      // 避免 mqttClient.end(true) 强制断开把 bye 消息丢弃
+      if (mqttClient && mqttClient.connected) {
+        const topic = devTopic();
+        try {
+          mqttClient.publish(topic, JSON.stringify({ type: 'bye' }), { qos: 1 }, doCleanup);
+          return;
+        } catch (e) {
+          console.error('[APP] bye publish failed:', e);
+        }
+      }
+      doCleanup();
+    }
+
+    btnConnect.onclick = connect;
+    btnStop.onclick = disconnect;
+
+    // 单选: 切换传输模式 (relay/P2P) -> 断开重连 (iceTransportPolicy 需新建 pc 才生效)
+    document.querySelectorAll('input[name="transport"]').forEach(r => {
+      r.addEventListener('change', () => {
+        if (!r.checked) return;
+        const mode = r.value;
+        setStatus('切换传输模式为 ' + (mode === 'p2p' ? 'P2P 直连' : '中继 (TURN relay)') + ', 自动重连...');
+        // 断开旧连接 (发 bye 通知设备), 然后按新模式重连
+        const doReconnect = () => {
+          const doConnectNew = () => {
+            if (pc) { try { pc.close(); } catch (e) {} pc = null; }
+            if (joinTimer) { clearInterval(joinTimer); joinTimer = null; }
+            resetVideo();   // 重建元素, 彻底重置解码会话 (防硬解器累积)
+            // 重新 connect (新 MQTT + 新 pc + 按新模式 setupPeer)
+            if (mqttClient) { try { mqttClient.end(true); } catch (e) {} mqttClient = null; }
+            connect();
+          };
+          // 先发 bye (QoS1), 等 PUBACK 确认后再重建, 避免 end(true) 丢弃 bye
+          if (mqttClient && mqttClient.connected) {
+            try {
+              mqttClient.publish(devTopic(), JSON.stringify({ type: 'bye' }), { qos: 1 }, doConnectNew);
+              return;
+            } catch (e) {}
+          }
+          doConnectNew();
+        };
+        setTimeout(doReconnect, 300);
+      });
+    });
+
+    // 页面加载自动连接: 后台建连, 用户点"连接/播放"时连接已就绪 -> 立即出图
+    // 房间号可来自 URL ?room=xxx, 否则用输入框默认值 (Device_3CDC7593854E)
+    window.addEventListener('load', () => {
+      const urlRoom = new URLSearchParams(location.search).get('room');
+      if (urlRoom) roomEl.value = urlRoom;
+      const room = normalizeRoom(roomEl.value);
+      if (room) {
+        setStatus('页面加载, 自动连接...');
+        // 立即连接 (不等 500ms), 让用户点击播放时连接已就绪
+        connect();
+      }
+    });
+
+    // 诊断: 浏览器 WebRTC 丢包/延迟统计 (调试动态绿屏用)
+    // 返回完整对比数据 (测试接口): 连接路径/解码率/PLI/NACK/码率/jitter 等
+    window.__getStats = async () => {
+      if (!pc) return JSON.stringify({ error: 'no pc', status: statusEl.textContent });
+      const stats = await pc.getStats();
+      let out = {
+        pcState: pc.connectionState, signaling: pc.signalingState,
+        status: statusEl.textContent,
+        transportMode: pc._transportMode || (document.querySelector('input[name="transport"]:checked')?.value || 'p2p')
+      };
+      const candMap = {};
+      stats.forEach(s => {
+        if (s.type === 'local-candidate' || s.type === 'remote-candidate') {
+          candMap[s.id] = (s.candidateType || '?') + ' ' + (s.address || '') + ':' + (s.port || '');
+        }
+      });
+      stats.forEach(s => {
+        if (s.type === 'inbound-rtp' && s.kind === 'video') {
+          out.video = { lost: s.packetsLost, nack: s.nackCount, received: s.packetsReceived,
+                        jitter: s.jitter, framesDecoded: s.framesDecoded, fps: s.framesPerSecond,
+                        bytes: s.bytesReceived, discarded: s.packetsDiscarded,
+                        framesRecv: s.framesReceived, framesDropped: s.framesDropped || 0,
+                        keyFrames: s.keyFramesDecoded || 0, pli: s.pliCount || 0, fir: s.firCount || 0 };
+          // 解码率: 已解码 / 已接收视频帧
+          if (s.framesReceived > 0) {
+            out.video.decodeRate = (s.framesDecoded / s.framesReceived * 100).toFixed(1) + '%';
+          }
+        }
+        if (s.type === 'candidate-pair' && s.state === 'succeeded') {
+          out.rtt = s.currentRoundTripTime;
+          out.path = (candMap[s.localCandidateId] || '?') + '  <-  ' + (candMap[s.remoteCandidateId] || '?');
+          out.availBitrate = s.availableOutgoingBitrate || 0;
+          out.pairLocalType = candMap[s.localCandidateId] || '?';
+          out.pairRemoteType = candMap[s.remoteCandidateId] || '?';
+        }
+      });
+      return JSON.stringify(out);
+    };
+
+    // 测试汇总接口: 返回格式化的对比数据 (供自动化/手动测试对比 relay vs P2P)
+    window.__getTestData = async () => {
+      const s = await window.__getStats();
+      const j = JSON.parse(s);
+      const v = j.video || {};
+      const fpsLine = document.getElementById('stats').textContent;
+      return {
+        time: new Date().toISOString(),
+        transportMode: j.transportMode,
+        path: j.path || '?',
+        pcState: j.pcState,
+        status: j.status,
+        fpsReported: v.fps ?? '-',
+        decodeRate: v.decodeRate || '-',
+        framesReceived: v.framesRecv ?? '-',
+        framesDecoded: v.framesDecoded ?? '-',
+        framesDropped: v.framesDropped ?? '-',
+        packetsLost: v.lost ?? '-',
+        nack: v.nack ?? '-',
+        pli: v.pli ?? '-',
+        keyFrames: v.keyFrames ?? '-',
+        rttMs: j.rtt != null ? (j.rtt * 1000).toFixed(0) : '-',
+        jitterMs: v.jitter != null ? (v.jitter * 1000).toFixed(1) : '-',
+        statsLine: fpsLine
+      };
+    };
+
+    // === 调试面板: 详细 WebRTC 底层数据 ===
+    (function() {
+      let prevBytes = 0, prevTs = 0, prevFrames = 0, prevFramesTs = 0;
+      setInterval(async () => {
+        const panel = document.getElementById('dbgPanel');
+        if (!panel || !panel.classList.contains('show') || !pc) return;
+        try {
+          const stats = await pc.getStats();
+          let vRtp = null, codec = null, pair = null, vDec = null;
+          stats.forEach(s => {
+            if (s.type === 'inbound-rtp' && s.kind === 'video') vRtp = s;
+            if (s.type === 'codec' && vRtp && s.id === vRtp.codecId) codec = s;
+            if (s.type === 'candidate-pair' && s.state === 'succeeded') pair = s;
+            if (s.type === 'track' && s.kind === 'video') vDec = s;
+          });
+
+          const now = Date.now();
+          let lines = [];
+          lines.push('[ Connection ] state=' + pc.connectionState + '  ice=' + pc.iceConnectionState);
+
+          if (vRtp) {
+            // bitrate calculation
+            let bitrate = '-';
+            if (prevBytes > 0 && prevTs > 0) {
+              const dt = (now - prevTs) / 1000;
+              if (dt > 0) bitrate = ((vRtp.bytesReceived - prevBytes) * 8 / dt / 1000000).toFixed(2) + ' Mbps';
+            }
+            prevBytes = vRtp.bytesReceived; prevTs = now;
+
+            // real decoded fps
+            let realFps = '-';
+            if (prevFrames > 0 && prevFramesTs > 0) {
+              const dt = (now - prevFramesTs) / 1000;
+              if (dt > 0) realFps = ((vRtp.framesDecoded - prevFrames) / dt).toFixed(1);
+            }
+            prevFrames = vRtp.framesDecoded; prevFramesTs = now;
+
+            lines.push('[ Video RTP ]');
+            lines.push('  decoded=' + vRtp.framesDecoded + '  received=' + vRtp.framesReceived +
+                        '  dropped=' + (vRtp.framesDropped || 0) + '  keyFrames=' + (vRtp.keyFramesDecoded || 0));
+            lines.push('  size=' + (vRtp.frameWidth || '-') + 'x' + (vRtp.frameHeight || '-') +
+                        '  fps_reported=' + (vRtp.framesPerSecond || 0).toFixed(1) +
+                        '  fps_real=' + realFps);
+            lines.push('  packets: recv=' + vRtp.packetsReceived + '  lost=' + vRtp.packetsLost +
+                        '  discarded=' + (vRtp.packetsDiscarded || 0) + '  nack=' + vRtp.nackCount);
+            lines.push('  bytes=' + (vRtp.bytesReceived / 1024 / 1024).toFixed(2) + ' MB' +
+                        '  bitrate=' + bitrate +
+                        '  jitter=' + ((vRtp.jitter || 0) * 1000).toFixed(1) + 'ms');
+            lines.push('  decoder=' + (vRtp.decoderImplementation || 'unknown') +
+                        '  pli=' + (vRtp.pliCount || 0) + '  fir=' + (vRtp.firCount || 0));
+          }
+
+          if (codec) {
+            lines.push('[ Codec ] ' + codec.mimeType + '  clock=' + codec.clockRate +
+                        '  payloadType=' + codec.payloadType);
+          }
+
+          if (pair) {
+            lines.push('[ Network ]');
+            lines.push('  rtt=' + ((pair.currentRoundTripTime || 0) * 1000).toFixed(0) + 'ms' +
+                        '  availBitrate=' + (pair.availableOutgoingBitrate ?
+                          (pair.availableOutgoingBitrate / 1000000).toFixed(2) + ' Mbps' : '-'));
+            lines.push('  bytesSent=' + (pair.bytesSent / 1024 / 1024).toFixed(2) + ' MB' +
+                        '  bytesRecv=' + (pair.bytesReceived / 1024 / 1024).toFixed(2) + ' MB');
+            lines.push('  candidate: local=' + (pair.localCandidateId || '') +
+                        '  remote=' + (pair.remoteCandidateId || ''));
+          }
+
+          if (vDec) {
+            lines.push('[ Track ] muted=' + vDec.muted + '  readyState=' + vDec.readyState);
+          }
+
+          panel.textContent = lines.join('\n');
+        } catch (e) {
+          panel.textContent = 'Error: ' + e.message;
+        }
+      }, 2000);
+    })();
+  </script>
+</body>
+</html>
