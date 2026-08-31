@@ -3,6 +3,7 @@
 > 基于 **ESP-IDF v6.0.2** + **官方 esp_webrtc / esp_capture** 的实时视频流方案。
 > SC2336 摄像头 → V4L2 M2M 硬件编码 → WebRTC → 手机 App / 浏览器低延迟播放。
 > 文档更新：2026-08-24（交接版）
+
 ---
 
 ## 1. 系统概述
@@ -64,7 +65,31 @@ flowchart LR
 | 补光灯 | 无独立补光灯 (night_mode LED=-1; night/led 命令走 GPIO23/ISP 增强逻辑) |
 | Flash / PSRAM | 16MB Flash / 32MB PSRAM (200MHz) |
 
-> C5 从机需单独烧录 ESP-Hosted slave 固件（本项目 `build_slave/`，目标 `esp32c5`）。
+### 3.1 C5 协处理器（从机）固件烧录
+
+> ⚠️ **两个芯片各刷各的固件**：P4 烧录的是本仓库 host 程序（§8）；C5 需要**单独烧录 ESP-Hosted slave 固件**（网络适配器），两者不通用。
+
+C5 从机固件来自 ESP-Hosted 组件自带 slave 工程，**直接在本仓库目录下**编译烧录：
+
+```bash
+# 设置目标为 esp32c5（不是 C6！本项目板载 C5）
+idf.py -C managed_components/espressif__esp_hosted/slave/ -B build_slave set-target esp32c5
+
+# 编译
+idf.py -C managed_components/espressif__esp_hosted/slave/ -B build_slave build
+
+# 烧录（COM 口为 C5 从机的串口，与 P4 host 的 COM19 不同，按实际接线）
+idf.py -C managed_components/espressif__esp_hosted/slave/ -B build_slave -p COM1 flash
+```
+
+- 产物：`build_slave/network_adapter.bin`
+- 官方默认示例是 C6，target 换成 `esp32c5` 即可（ESP32-C5 支持 SDIO，见
+  `managed_components/espressif__esp_hosted/slave/README.md`）
+- ⚠️ **SDIO 引脚**：官方 C6 示例默认引脚（CLK=19 CMD=18 D0=20 D1=21 D2=22 D3=23）与本
+  自绘板**不同**（本板 CMD=19 CLK=18 D0=14 D1=15 D2=16 D3=17 RST=54，见上表）。
+  若重新编译从机固件，需在 slave 工程 sdkconfig 中把 SDIO GPIO 改成上表值。
+- 检查从机是否就绪：P4 串口日志应出现 `transport: Slave chip Id[12]` /
+  `Coprocessor Boot-up`，WiFi 才由 C5 提供。
 
 ---
 

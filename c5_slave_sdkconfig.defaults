@@ -1,0 +1,15 @@
+# C5 从机 (ESP-Hosted slave) 板级覆盖配置 — WT9932P4-TINY 自绘板
+#
+# 用法: 编译 C5 固件时通过 SDKCONFIG_DEFAULTS 环境变量追加此文件,
+#       放在 slave 自带 sdkconfig.defaults(.esp32c5) 之后:
+#
+#   export SDKCONFIG_DEFAULTS="$PWD/managed_components/espressif__esp_hosted/slave/sdkconfig.defaults;\
+# $PWD/managed_components/espressif__esp_hosted/slave/sdkconfig.defaults.esp32c5;\
+# $PWD/c5_slave_sdkconfig.defaults"
+#
+# ⚠️ 重要说明 (针对 ESP32-C5):
+#   - C5 的 SDIO 数据/时钟引脚 (CMD=10 CLK=9 D0=8 D1=7 D2=14 D3=13) 由芯片硬件
+#     固定, Kconfig 中 range 被锁死 ("Value cannot be configured"), 无法修改。
+#     因此 P4 host 侧必须把 SDIO 走线接到 C5 的这些固定引脚上。
+#   - 唯一可按板配置的是复位脚: 本自绘板 C5 RST=54。
+CONFIG_ESP_SDIO_GPIO_RESET=54

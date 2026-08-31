@@ -2,6 +2,16 @@
 # So esp_peer can resolve browser mDNS host candidate (.local) -> LAN host direct, no TURN relay
 CONFIG_LWIP_IGMP=y
 
+# syncTime.c 用 esp_sntp_servermode_dhcp() 从 DHCP 获取 NTP 服务器 (否则该 API 未声明 -> 编译错)
+CONFIG_LWIP_DHCP_GET_NTP_SRV=y
+
+# ---- 16MB Flash 双 OTA 分区表 (partitions.csv) ----
+# 默认 single-app 只有 1MB factory, 固件 ~3.2MB 会溢出; 必须用项目自定义分区表
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+# 板载 16MB Flash (默认 2MB, 分区表 16MB 会放不下)
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+
 # SC2336 camera: MIPI 2lane RAW8 1280x720@30fps (esp32p4_rtsp_demo 验证过的模式;
 # RAW8 1024x600@30 实测传感器不出帧 -> 播放失败, 勿再切回)
 CONFIG_CAMERA_SC2336=y
@@ -46,8 +56,15 @@ CONFIG_ESP_HOSTED_SDIO_4_BIT_BUS=y
 # 板级: WT9932P4-TINY 板载 ESP32-C5, 自定义 SDIO 引脚 (CMD=19/CLK=18/D0-3:14-17/RST=54)
 # 无官方开发板预设 -> CONFIG_ESP_HOSTED_P4_DEV_BOARD_NONE (默认选中)
 # (注: CONFIG_ESP32P4_EYE_C6_BOARD 是 P4X-EYE/C6 的死配置, 从机为 C5 时不生效, 已移除)
-# BT over C6 VHCI (master switch; HCI type VHCI auto-selected)
+# BT over C5 VHCI: P4 跑 Bluedroid host 栈, HCI 经 esp_hosted VHCI 转发到 C5 从机
+# 必须先开 CONFIG_BT_ENABLED, esp_hosted 的 ESP_HOSTED_ENABLE_BT_BLUEDROID 才会出现
+CONFIG_BT_ENABLED=y
 CONFIG_ESP_HOSTED_ENABLE_BT_BLUEDROID=y
+# bles.c 用传统 BLE 4.2 广播 API (esp_ble_gap_config_adv_data/start_advertising),
+# 而 BT_BLE_50_FEATURES_SUPPORTED 默认 y 会把 4.2 API 全部编译掉 -> 链接错误.
+# 二者互斥, 必须启用 4.2 并关闭 5.0.
+CONFIG_BT_BLE_42_FEATURES_SUPPORTED=y
+CONFIG_BT_BLE_50_FEATURES_SUPPORTED=n
 
 # ---- H.264 V4L2 M2M encoder device (/dev/video11) ----
 # B 方案: 手动 V4L2 M2M 编码 (esp32p4_rtsp_demo 方式), 可用 V4L2 控件配 QP/GOP/码率
