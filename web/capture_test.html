@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>P4 抓拍测试（模拟 MCU 拍照）</title>
+<style>
+  :root {
+    --bg: #0b1220; --card: #141d30; --border: #26334a; --text: #e2e8f0; --sub: #8aa0b8;
+    --accent: #2f9dff; --green: #34d399; --red: #f87171; --yellow: #fbbf24; --input-bg: #0b1220;
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text);
+         display: flex; flex-direction: column; align-items: center; min-height: 100vh; padding: 28px 16px 40px; }
+  h1 { font-size: 22px; margin-bottom: 6px; color: var(--accent); letter-spacing: .5px; font-weight: 700; }
+  .subtitle { font-size: 12px; color: var(--sub); margin-bottom: 22px; text-align: center; line-height: 1.7; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 16px; padding: 20px 22px;
+          width: 100%; max-width: 720px; margin-bottom: 18px; box-shadow: 0 10px 30px rgba(0,0,0,.35); }
+  .field { margin-bottom: 14px; }
+  .field > label { display: block; font-size: 12px; margin-bottom: 6px; color: var(--sub); font-weight: 600; letter-spacing: .4px; }
+  input[type=text] { width: 100%; padding: 11px 13px; border-radius: 10px; border: 1px solid var(--border);
+          background: var(--input-bg); color: var(--text); font-size: 13px; outline: none; transition: border-color .15s; }
+  input[type=text]:focus { border-color: var(--accent); }
+  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .btn { padding: 10px 22px; border: none; border-radius: 10px; font-size: 14px; font-weight: 600; cursor: pointer;
+         background: var(--accent); color: #fff; transition: opacity .15s, transform .06s; }
+  .btn:hover:not(:disabled) { opacity: .88; }
+  .btn:active:not(:disabled) { transform: scale(.97); }
+  .btn:disabled { background: #334155; cursor: not-allowed; opacity: .55; }
+  .btn.shot { background: #16a34a; font-size: 15px; padding: 12px 30px; }
+  .btn.ghost { background: #1f2c44; }
+  .status { font-size: 13px; margin-top: 10px; color: var(--sub); min-height: 18px; }
+  .status.ok { color: var(--green); } .status.err { color: var(--red); } .status.warn { color: var(--yellow); }
+  .hint { font-size: 12px; color: #5b7089; margin-top: 8px; line-height: 1.7; }
+  .warn-box { background: rgba(251,191,36,.08); border: 1px solid rgba(251,191,36,.35); border-radius: 10px;
+              padding: 12px 14px; font-size: 12px; color: #e8c56a; line-height: 1.7; }
+  progress { width: 100%; height: 8px; margin-top: 10px; accent-color: var(--accent); display: none; }
+  #photoWrap { display: none; margin-top: 14px; text-align: center; }
+  #photo { max-width: 100%; border-radius: 12px; border: 1px solid var(--border); background: #000;
+           box-shadow: 0 10px 30px rgba(0,0,0,.35); }
+  #logPanel { background: var(--input-bg); border: 1px solid var(--border); border-radius: 10px;
+              padding: 12px; font-size: 12px; font-family: 'Cascadia Code', Consolas, monospace;
+              color: #7dd3fc; line-height: 1.7; white-space: pre-wrap; word-break: break-all;
+              max-height: 260px; min-height: 60px; overflow-y: auto; }
+  #logPanel .t { color: #64748b; }
+  #logPanel .ok { color: var(--green); } #logPanel .err { color: var(--red); } #logPanel .warn { color: var(--yellow); }
+  .link-btn { display: inline-block; margin-top: 10px; padding: 8px 16px; border-radius: 8px;
+              background: #1f2c44; color: #7dd3fc; font-size: 12px; text-decoration: none; cursor: pointer; border: none; }
+  .link-btn:hover { background: #27364f; }
+</style>
+</head>
+<body>
+  <h1>P4 抓拍测试</h1>
+  <div class="subtitle">
+    点击「拍照」→ 网页模拟 MCU 发送拍照指令（MQTT <code>device/{no}/cmd {"type":"capture"}</code>）<br>
+    → 设备抓帧编码 JPEG → 分片回传 <code>device/{no}/photo</code> → 本页重组显示
+  </div>
+
+  <div class="card">
+    <div class="warn-box">
+      ⚠️ 抓拍仅在<b>无人观看视频</b>时执行：若正有人在看（WebRTC 已连接），设备会丢弃拍照指令
+      （控制台日志「观看视频中, 丢弃抓拍请求」）。测试前请先关闭视频观看页面。
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="field">
+      <label>设备号（device_no，如 DDY_3CDC7593AB5E）</label>
+      <input type="text" id="devNo" spellcheck="false" placeholder="DDY_xxxxxxxxxxxx">
+    </div>
+    <div class="field">
+      <label>MQTT WebSocket 地址</label>
+      <input type="text" id="wsUrl" value="ws://1.15.105.86:8083/mqtt" spellcheck="false">
+    </div>
+    <div class="row">
+      <button class="btn" id="btnConnect">连接 MQTT</button>
+      <button class="btn shot" id="btnShot" disabled>📷 拍照</button>
+      <button class="btn ghost" id="btnReset">重置接收</button>
+    </div>
+    <div class="status" id="status"></div>
+  </div>
+
+  <div class="card">
+    <div class="status" id="rxInfo" style="margin:0">接收进度：—</div>
+    <progress id="rxBar" max="100" value="0"></progress>
+    <div id="photoWrap">
+      <img id="photo" alt="snapshot">
+      <div><a class="link-btn" id="dl" download>⬇ 下载 JPEG</a></div>
+    </div>
+    <div class="hint">照片经 MQTT 分片直接回传（不留存设备本地），并上报 MQTT photo 事件。</div>
+  </div>
+
+  <div class="card">
+    <div class="status" style="margin:0 0 8px">日志</div>
+    <div id="logPanel"></div>
+  </div>
+
+<script src="mqtt.min.js"></script>
+<script>
+/* 兜底: 本地 mqtt.min.js 缺失时回退到 CDN（CDN 常被墙, 优先本地） */
+if (typeof mqtt === 'undefined') {
+  document.write('<script src="https://unpkg.com/mqtt/dist/mqtt.min.js"><\/script>');
+}
+</script>
+<script>
+'use strict';
+const $ = (id) => document.getElementById(id);
+
+let mqttClient = null;
+let rx = null;   /* 分片重组状态 */
+
+function log(msg, cls) {
+  const ts = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+  const line = document.createElement('div');
+  line.innerHTML = `<span class="t">[${ts}]</span> <span class="${cls || ''}">${escapeHtml(msg)}</span>`;
+  $('logPanel').appendChild(line);
+  $('logPanel').scrollTop = $('logPanel').scrollHeight;
+}
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+function setStatus(text, cls) {
+  $('status').textContent = text;
+  $('status').className = 'status ' + (cls || '');
+}
+
+function devNo() { return $('devNo').value.trim(); }
+function topicCmd()   { return `device/${devNo()}/cmd`; }
+function topicPhoto() { return `device/${devNo()}/photo`; }
+function topicEvent() { return `device/${devNo()}/event`; }
+
+/* ==================== MQTT ==================== */
+function connect() {
+  const dev = devNo();
+  if (!dev) { alert('请输入设备号（device_no）'); return; }
+  localStorage.setItem('capture_devNo', dev);
+  localStorage.setItem('capture_wsUrl', $('wsUrl').value.trim());
+
+  if (mqttClient) { try { mqttClient.end(true); } catch (e) {} mqttClient = null; }
+  const ws = $('wsUrl').value.trim();
+  setStatus('正在连接 MQTT ...');
+  log(`连接 ${ws}（设备 ${dev}）`);
+
+  mqttClient = mqtt.connect(ws, {
+    clientId: 'webcap_' + Math.random().toString(16).slice(2, 10),
+    protocols: ['mqtt'],          /* EMQX 要求 WebSocket 子协议 mqtt */
+    reconnectPeriod: 3000,
+    connectTimeout: 8000,
+  });
+
+  mqttClient.on('connect', () => {
+    setStatus('MQTT 已连接', 'ok');
+    $('btnShot').disabled = false;
+    mqttClient.subscribe([topicPhoto(), topicEvent()], { qos: 1 }, (err) => {
+      log(err ? `订阅失败: ${err.message}` : `已订阅 ${topicPhoto()} / ${topicEvent()}`, err ? 'err' : 'ok');
+    });
+  });
+  mqttClient.on('message', (topic, payload) => handleMessage(topic, payload.toString()));
+  mqttClient.on('reconnect', () => log('MQTT 重连中...'));
+  mqttClient.on('error', (e) => { setStatus('MQTT 错误: ' + e.message, 'err'); log('MQTT 错误: ' + e.message, 'err'); });
+  mqttClient.on('close', () => { setStatus('MQTT 已断开'); $('btnShot').disabled = true; });
+}
+
+/* ==================== 拍照 ==================== */
+function shoot() {
+  if (!mqttClient || !mqttClient.connected) { log('MQTT 未连接', 'err'); return; }
+  const msg = JSON.stringify({ type: 'capture' });
+  mqttClient.publish(topicCmd(), msg, { qos: 1 });
+  log(`→ ${topicCmd()}  ${msg}`, 'ok');
+  rx = null;
+  $('photoWrap').style.display = 'none';
+  $('rxBar').style.display = 'block';
+  $('rxBar').value = 0;
+  $('rxInfo').textContent = '等待照片回传…';
+}
+
+/* ==================== 接收与重组 ==================== */
+function handleMessage(topic, text) {
+  let msg = null;
+  try { msg = JSON.parse(text); } catch (e) { /* 非 JSON */ }
+
+  if (msg && msg.type === 'photo_chunk') {
+    onChunk(msg);
+    return;
+  }
+  /* 其他事件（photo/confirm 等）原样打印 */
+  log(`← ${topic}  ${text.length > 260 ? text.slice(0, 260) + '…' : text}`);
+}
+
+function onChunk(msg) {
+  if (!rx || rx.id !== msg.id) {
+    rx = { id: msg.id, total: msg.total, size: msg.size, name: msg.name,
+           chunks: new Array(msg.total), got: 0, t0: performance.now() };
+    log(`开始接收 ${msg.name}（${msg.total} 片 / ${(msg.size / 1024).toFixed(1)} KB）`);
+  }
+  if (rx.chunks[msg.seq] === undefined || rx.chunks[msg.seq] === null) {
+    rx.chunks[msg.seq] = msg.data;
+    rx.got++;
+  }
+  $('rxBar').max = rx.total;
+  $('rxBar').value = rx.got;
+  $('rxInfo').textContent = `接收中：${rx.got}/${rx.total} 片（${(msg.size / 1024).toFixed(1)} KB）`;
+  if (rx.got === rx.total) finish();
+}
+
+function finish() {
+  try {
+    /* 每片独立 base64 解码后按字节拼接。
+     * ⚠️ 不能 join 后整体 atob: 4096B/片 的 base64 各自带 '=' 填充,
+     * 拼接后中间的 '==' 会导致 "The string to be decoded is not correctly encoded" */
+    const parts = [];
+    let totalLen = 0;
+    for (let i = 0; i < rx.total; i++) {
+      const s = rx.chunks[i];
+      if (!s) throw new Error(`缺少分片 seq=${i}`);
+      const bin = atob(s);
+      const arr = new Uint8Array(bin.length);
+      for (let j = 0; j < bin.length; j++) arr[j] = bin.charCodeAt(j);
+      parts.push(arr);
+      totalLen += arr.length;
+    }
+    const bytes = new Uint8Array(totalLen);
+    let off = 0;
+    for (const p of parts) { bytes.set(p, off); off += p.length; }
+    if (rx.size && bytes.length !== rx.size) {
+      log(`⚠️ 重组大小不符: ${bytes.length} != ${rx.size}`, 'err');
+    }
+    const url = URL.createObjectURL(new Blob([bytes], { type: 'image/jpeg' }));
+    $('photo').src = url;
+    $('dl').href = url;
+    $('dl').download = rx.name;
+    $('photoWrap').style.display = 'block';
+    const ms = Math.round(performance.now() - rx.t0);
+    const kb = (bytes.length / 1024).toFixed(1);
+    $('rxInfo').textContent = `✅ ${rx.name} · ${kb} KB · 接收耗时 ${ms} ms`;
+    log(`✅ 照片接收完成：${rx.name}（${kb} KB, ${rx.total} 片, ${ms} ms）`, 'ok');
+  } catch (e) {
+    log('图片重组失败：' + e.message, 'err');
+  }
+  rx = null;
+}
+
+/* ==================== 初始化 ==================== */
+$('btnConnect').onclick = connect;
+$('btnShot').onclick = shoot;
+$('btnReset').onclick = () => {
+  rx = null;
+  $('rxBar').value = 0;
+  $('rxInfo').textContent = '接收进度：—';
+  $('photoWrap').style.display = 'none';
+  log('已重置接收状态');
+};
+
+const savedDev = localStorage.getItem('capture_devNo');
+if (savedDev) $('devNo').value = savedDev;
+const savedWs = localStorage.getItem('capture_wsUrl');
+if (savedWs) $('wsUrl').value = savedWs;
+
+log('页面就绪。填写设备号 → 连接 MQTT → 点击「📷 拍照」。');
+</script>
+</body>
+</html>

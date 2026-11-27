@@ -26,7 +26,7 @@ dependencies:
       require: private
       version: '>=5.0'
     source:
-      registry_url: https://components.espressif.com
+      registry_url: https://components.espressif.com/
       type: service
     version: 0.6.0
   espressif/eppp_link:
@@ -40,7 +40,7 @@ dependencies:
       require: private
       version: '>=5.2'
     source:
-      registry_url: https://components.espressif.com
+      registry_url: https://components.espressif.com/
       type: service
     version: 1.1.5
   espressif/esp-dsp:
@@ -50,7 +50,7 @@ dependencies:
       require: private
       version: '>=4.2'
     source:
-      registry_url: https://components.espressif.com
+      registry_url: https://components.espressif.com/
       type: service
     version: 1.8.0
   espressif/esp-sr:
@@ -72,7 +72,7 @@ dependencies:
       require: private
       version: '>=5.0'
     source:
-      registry_url: https://components.espressif.com
+      registry_url: https://components.espressif.com/
       type: service
     version: 2.4.7
   espressif/esp_asrc:
@@ -209,7 +209,7 @@ dependencies:
       require: private
       version: '>=5.3'
     source:
-      registry_url: https://components.espressif.com
+      registry_url: https://components.espressif.com/
       type: service
     version: 2.12.6
   espressif/esp_image_effects:
@@ -249,7 +249,7 @@ dependencies:
     component_hash: 390a00633bdd35cf90bdfc55cdfe895a937546e86c63cee18989bf0c1ff194bc
     dependencies: []
     source:
-      registry_url: https://components.espressif.com
+      registry_url: https://components.espressif.com/
       type: service
     version: 1.2.2
   espressif/esp_new_jpeg:
@@ -289,7 +289,7 @@ dependencies:
       require: private
       version: '>=5.3'
     source:
-      registry_url: https://components.espressif.com
+      registry_url: https://components.espressif.com/
       type: service
     version: 0.0.8
   espressif/esp_serial_slave_link:
@@ -422,14 +422,14 @@ dependencies:
       require: private
       version: ^1.0
     source:
-      registry_url: https://components.espressif.com
+      registry_url: https://components.espressif.com/
       type: service
     version: 1.0.1
   espressif/gmf_core:
     component_hash: f242674fc224543cc8df3608730b039b3bc1fd7639741bfc4815d13df5a993fc
     dependencies: []
     source:
-      registry_url: https://components.espressif.com
+      registry_url: https://components.espressif.com/
       type: service
     version: 1.0.0
   espressif/gmf_fft:
@@ -455,7 +455,7 @@ dependencies:
       require: private
       version: ^1.0
     source:
-      registry_url: https://components.espressif.com
+      registry_url: https://components.espressif.com/
       type: service
     version: 1.0.1
   espressif/media_lib_sal:
@@ -495,7 +495,7 @@ dependencies:
       require: private
       version: '>=5.4'
     source:
-      registry_url: https://components.espressif.com
+      registry_url: https://components.espressif.com/
       type: service
     targets:
     - esp32s2
@@ -519,7 +519,7 @@ dependencies:
       - if: target not in ["linux"]
       version: ^1.0.0
     source:
-      registry_url: https://components.espressif.com
+      registry_url: https://components.espressif.com/
       type: service
     targets:
     - esp32s2
@@ -540,7 +540,7 @@ dependencies:
       require: private
       version: '>=0.1'
     source:
-      registry_url: https://components.espressif.com
+      registry_url: https://components.espressif.com/
       type: service
     version: 0.3.2
   idf:
@@ -576,23 +576,36 @@ dependencies:
     version: 0.9.0
 direct_dependencies:
 - espressif/cjson
+- espressif/dl_fft
+- espressif/eppp_link
+- espressif/esp-dsp
+- espressif/esp-sr
 - espressif/esp_audio_codec
 - espressif/esp_audio_effects
 - espressif/esp_cam_sensor
 - espressif/esp_capture
 - espressif/esp_codec_dev
+- espressif/esp_hosted
 - espressif/esp_image_effects
+- espressif/esp_muxer
 - espressif/esp_peer
+- espressif/esp_sccb_intf
 - espressif/esp_video
 - espressif/esp_video_codec
 - espressif/esp_websocket_client
 - espressif/esp_wifi_remote
+- espressif/gmf_audio
+- espressif/gmf_core
+- espressif/gmf_video
 - espressif/media_lib_sal
 - espressif/mqtt
 - espressif/nghttp
+- espressif/usb
+- espressif/usb_host_uvc
+- espressif/wifi_remote_over_eppp
 - idf
 - tempotian/av_render
 - tempotian/media_lib_utils
-manifest_hash: a83224406002bf53bf9cf3ae4ce1b0e3c9ea25d97b5095db4bf1e5b86a78b277
+manifest_hash: c1c9324467b5052a8a5612e621162321d4501a748e1bd3ea64c75c93387d6124
 target: esp32p4
 version: 3.0.0

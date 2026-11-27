@@ -54,13 +54,25 @@ extern "C"
     // MQTT事件回调函数类型
     typedef void (*mqtt_client_event_callback_t)(const mqtt_client_event_t *event);
 
-// MQTT客户端配置
-#define MQTT_BROKER_URI "mqtt://1.15.105.86" // MQTT代理地址
+/* ==================== MQTT Broker 环境切换（2026-11-27）====================
+ * 该宏只是「无 NVS 时的默认值」：配网时后端 preBind 下发的 mqtt_host 会存 NVS 并优先使用。
+ * 切换环境三步：① 改这里 → ② 让对应环境 .env 的 MQTT_HOST 保持一致
+ *              → ③ **重新配网或擦 NVS**（否则旧 mqtt_host 仍生效）
+ */
+/* 生产环境（2026-11-27 切回） */
+#define MQTT_BROKER_URI "mqtt://mqtt.service.dingdingyu.cn:1883"
+/* 测试环境（切换时注释上一行、放开本行）
+ * #define MQTT_BROKER_URI "mqtt://1.15.105.86"
+ * ⚠️ 必须用 mqtt. 子域：service.dingdingyu.cn 主域经 EdgeOne 加速，1883 不可达 */
 #define MQTT_LWT_TOPIC "esp32/status"        // 遗嘱主题
 #define MQTT_LWT_MSG "offline"               // 遗嘱消息
 #define MQTT_LWT_QOS 0                       // 遗嘱QoS级别
 #define MQTT_LWT_RETAIN false                // 遗嘱保留标志
-#define MQTT_KEEPALIVE 120                   // 保持连接时间（秒）
+#define MQTT_KEEPALIVE 20                    // 保持连接时间（秒）
+// ⚠️ 对齐 p4cam OPTIMIZATION.md §4.23: 原 120s 意味着半开 TCP (NAT 表超时/WiFi 漫游/
+// 路由器回收会话) 最坏要 180s 才能被发现, 期间网页发的 join 全部石沉大海 ->
+// 用户看到「空闲很久后点播放要等好几分钟」。20s 后最坏发现时间降到 ~30s,
+// 配合 mqttClient 的 10s 健康检查 (mqtt_health_tick) 还会主动重连。
 #define MQTT_DISABLE_CLEAN_SESSION false     // 清理会话（不保留持久会话）
 // ⚠️ 必须 true=清理会话：若持久会话 + QoS1 DeleteDevice 未 PUBACK，EMQX 会在设备重连时
 // 补发 DeleteDevice → 设备再次恢复出厂 → 死循环无法配网。clean_session=true 重连不恢复旧会话，

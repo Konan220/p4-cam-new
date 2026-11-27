@@ -65,6 +65,27 @@ void send_uptime_to_debug(void) {
     send_json_to_debug(root);
 }
 
+// ============ temp ============
+/* 保留 1 位小数（cJSON 直接写 float 会出现 39.300003 之类的尾巴） */
+static double round1(float v) {
+    return (double)((int)(v * 10.0f + (v < 0 ? -0.5f : 0.5f))) / 10.0;
+}
+
+void send_temp_to_debug(void) {
+    float celsius = 0.0f, min_c = 0.0f, max_c = 0.0f;
+    bool ok = temp_monitor_read(&celsius, &min_c, &max_c);
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddStringToObject(root, "type", "temp");
+    cJSON_AddStringToObject(root, "core", "p4"); /* C5 无温度 RPC，见 docs.md §23 */
+    cJSON_AddBoolToObject(root, "ok", ok);
+    if (ok) {
+        cJSON_AddNumberToObject(root, "celsius", round1(celsius));
+        cJSON_AddNumberToObject(root, "min", round1(min_c));
+        cJSON_AddNumberToObject(root, "max", round1(max_c));
+    }
+    send_json_to_debug(root);
+}
+
 // ============ reset ============
 void send_reset_to_debug(void) {
     cJSON *root = cJSON_CreateObject();
@@ -132,7 +153,8 @@ void send_tasks_to_debug(void) {
     UBaseType_t n = uxTaskGetNumberOfTasks();
     TaskStatus_t *tasks = malloc(sizeof(TaskStatus_t) * n);
     if (tasks) {
-        uint32_t total_runtime;
+        /* 运行时间计数器类型由 CONFIG_FREERTOS_RUN_TIME_COUNTER_TYPE_U64 决定 */
+        configRUN_TIME_COUNTER_TYPE total_runtime;
         n = uxTaskGetSystemState(tasks, n, &total_runtime);
         for (UBaseType_t i = 0; i < n; i++) {
             cJSON *t = cJSON_CreateObject();

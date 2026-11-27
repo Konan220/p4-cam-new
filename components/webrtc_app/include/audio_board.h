@@ -14,6 +14,21 @@
 
 #include "esp_codec_dev.h"
 
+/**
+ * 语音对讲总开关 (P4)
+ *
+ * 2026-10-16 产品决策: P4 不再使用语音对讲 (对讲/听音功能下线) → 置 0.
+ *
+ *   0 = 禁用: 不初始化 ES8311/I2S, 不建音频采集/播放管道 (media_sys),
+ *       WebRTC audio_dir=NONE + 无音频编码器 → SDP 无音频轨道, 纯视频会话
+ *       (App 端同步移除 对讲/静音 按钮, 见 v50_pro_profile.dart)
+ *   1 = 启用: 双向对讲 SEND_RECV — mic -> OPUS -> 浏览器;
+ *       浏览器 -> OPUS -> av_render 解码 -> I2S -> ES8311 -> NS4150B -> 喇叭
+ *
+ * 使用点: media_sys.c (audio_init/audio_deinit 及调用), webrtc_app.c (peer_cfg)
+ */
+#define P4_VOICE_TALK_ENABLE    0
+
 #ifdef __cplusplus
 extern "C" {
 #endif

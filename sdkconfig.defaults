@@ -1,24 +1,43 @@
-# Enable lwIP IGMP multicast: mDNS query needs to join 224.0.0.251:5353
-# So esp_peer can resolve browser mDNS host candidate (.local) -> LAN host direct, no TURN relay
-CONFIG_LWIP_IGMP=y
+# ESP-IDF 6.0.2 最小配置（2026-10-27 用 `idf.py save-defconfig` 校对，人工保留注释）
+# ⚠️ 本文件必须覆盖 sdkconfig 中所有“非默认值”；否则删除 sdkconfig 后全新构建会回落默认值，
+#    导致 PSRAM 关闭、分区表偏移变 0x8000、SDIO 队列/复位延迟变小等问题。
+CONFIG_IDF_TARGET="esp32p4"
+
+# ---- mDNS / IGMP ----
+# IDF 6.0.2 已删除 CONFIG_LWIP_IGMP Kconfig 符号；components/lwip/port/include/lwipopts.h
+# 中 LWIP_IGMP 恒为 1，mDNS 组播不受影响。不要再写 CONFIG_LWIP_IGMP（会产生 unknown kconfig symbol 警告）。
 
 # syncTime.c 用 esp_sntp_servermode_dhcp() 从 DHCP 获取 NTP 服务器 (否则该 API 未声明 -> 编译错)
 CONFIG_LWIP_DHCP_GET_NTP_SRV=y
+# 多 NTP 服务器容错（webrtc_utils_time.c 按 CONFIG_LWIP_SNTP_MAX_SERVERS > 1 编译分支）
+CONFIG_LWIP_SNTP_MAX_SERVERS=5
 
 # ---- 16MB Flash 双 OTA 分区表 (partitions.csv) ----
 # 默认 single-app 只有 1MB factory, 固件 ~3.2MB 会溢出; 必须用项目自定义分区表
 CONFIG_PARTITION_TABLE_CUSTOM=y
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+# 分区表放 0x10000：当前 bootloader 约 0x5d50 字节，默认 0x8000 偏移只留 0x6000 会超限
+CONFIG_PARTITION_TABLE_OFFSET=0x10000
 # 板载 16MB Flash (默认 2MB, 分区表 16MB 会放不下)
 CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
 
-# SC2336 camera: MIPI 2lane RAW8 1280x720@30fps (esp32p4_rtsp_demo 验证过的模式;
-# RAW8 1024x600@30 实测传感器不出帧 -> 播放失败, 勿再切回)
+# ---- PSRAM（ESP32-P4 默认 n，必须显式开启）----
+# v4l2_m2m 1080p 帧缓冲约 3.1MB 从 PSRAM 分配；mbedTLS EXTERNAL_MEM_ALLOC 也依赖 PSRAM
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_HEX=y
+CONFIG_SPIRAM_SPEED_200M=y
+
+# SC2336 camera: MIPI 2lane RAW10 1920x1080@25fps (1080p 修复, 2026-10-20)
+# - 必须与 v4l2_m2m.h 的 M2M_WIDTH/M2M_HEIGHT/M2M_FPS 完全一致;
+#   esp_video 在 esp_video_init() 时按 sensor 默认格式锁定分辨率, 后续 S_FMT
+#   不一致会返回 errno=22 (input width/height is not supported)。
 CONFIG_CAMERA_SC2336=y
 CONFIG_CAMERA_SC2336_AUTO_DETECT_MIPI_INTERFACE_SENSOR=y
-CONFIG_CAMERA_SC2336_MIPI_RAW8_1280X720_30FPS=y
-CONFIG_CAMERA_SC2336_MIPI_DEFAULT_FMT_RAW8_1280X720_30FPS=y
-CONFIG_CAMERA_SC2336_MIPI_IF_FORMAT_INDEX_DEFAULT=9
+# 显式关闭 720p RAW8，避免全新构建选中旧档位
+CONFIG_CAMERA_SC2336_MIPI_RAW8_1280X720_30FPS=n
+CONFIG_CAMERA_SC2336_MIPI_RAW10_1920X1080_25FPS_2_LANE=y
+CONFIG_CAMERA_SC2336_MIPI_DEFAULT_FMT_RAW10_1920X1080_25FPS_2_LANE=y
+CONFIG_CAMERA_SC2336_MIPI_IF_FORMAT_INDEX_DEFAULT=4
 # DVP 格式必须保留启用 (Kconfig 无 default 时 DVP_IF_FORMAT_INDEX_DEFAULT 未定义 -> 编译错误)
 CONFIG_CAMERA_SC2336_DVP_RAW10_1280X720_30FPS=y
 CONFIG_CAMERA_SC2336_DVP_DEFAULT_FMT_RAW10_1280X720_30FPS=y
@@ -30,8 +49,8 @@ CONFIG_MBEDTLS_X509_CRT_WRITE_C=y
 
 # ---- TCP/UDP optimization for WebRTC 12Mbps streaming ----
 # TCP send/recv buffer: 5760 -> 16384, avoid blocking high-bitrate stream
-CONFIG_LWIP_TCP_SND_BUF_DEFAULT=16384
-CONFIG_LWIP_TCP_WND_DEFAULT=16384
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=8192
+CONFIG_LWIP_TCP_WND_DEFAULT=8192
 # TCP recv mailbox: 6 -> 16, WebRTC data+signaling concurrent sockets
 CONFIG_LWIP_TCP_RECVMBOX_SIZE=16
 # Max sockets: 10 -> 16, ICE opens multiple sockets
@@ -53,26 +72,55 @@ CONFIG_ESP_HOSTED_ENABLED=y
 CONFIG_ESP_HOSTED_SDIO_HOST_INTERFACE=y
 CONFIG_ESP_HOSTED_SDIO_SLOT_1=y
 CONFIG_ESP_HOSTED_SDIO_4_BIT_BUS=y
-# 板级: WT9932P4-TINY 板载 ESP32-C5, 自定义 SDIO 引脚 (CMD=19/CLK=18/D0-3:14-17/RST=54)
+# SDIO 队列与从机复位等待（esp_hosted 默认 TX/RX 20、1500ms；这里为实测调优值）
+CONFIG_ESP_HOSTED_SDIO_TX_Q_SIZE=32
+CONFIG_ESP_HOSTED_SDIO_RX_Q_SIZE=32
+CONFIG_ESP_HOSTED_SDIO_RESET_DELAY_MS=6000
+# 板级: WT9932P4-TINY 板载 ESP32-C5；P4 侧使用 slot1 默认引脚
+# (CMD=19/CLK=18/D0-3:14-17/RST=54)，对应 C5 固定引脚 CMD=10/CLK=9/D0-3=8,7,14,13
 # 无官方开发板预设 -> CONFIG_ESP_HOSTED_P4_DEV_BOARD_NONE (默认选中)
 # (注: CONFIG_ESP32P4_EYE_C6_BOARD 是 P4X-EYE/C6 的死配置, 从机为 C5 时不生效, 已移除)
+# 从机 target（esp_wifi_remote 的 slave 选择；P4 默认 C6，这里必须显式选 C5）
+CONFIG_SLAVE_IDF_TARGET_ESP32C5=y
 # BT over C5 VHCI: P4 跑 Bluedroid host 栈, HCI 经 esp_hosted VHCI 转发到 C5 从机
 # 必须先开 CONFIG_BT_ENABLED, esp_hosted 的 ESP_HOSTED_ENABLE_BT_BLUEDROID 才会出现
 CONFIG_BT_ENABLED=y
 CONFIG_ESP_HOSTED_ENABLE_BT_BLUEDROID=y
+# bles.c 只用 GATTS（配网服务），不扫描/不连外设 -> GATTC 关闭
+CONFIG_BT_GATTC_ENABLE=n
 # bles.c 用传统 BLE 4.2 广播 API (esp_ble_gap_config_adv_data/start_advertising),
 # 而 BT_BLE_50_FEATURES_SUPPORTED 默认 y 会把 4.2 API 全部编译掉 -> 链接错误.
 # 二者互斥, 必须启用 4.2 并关闭 5.0.
 CONFIG_BT_BLE_42_FEATURES_SUPPORTED=y
 CONFIG_BT_BLE_50_FEATURES_SUPPORTED=n
 
+# ---- 有线以太网未使用（P4 通过 C5 WiFi 联网）----
+CONFIG_ETH_USE_ESP32_EMAC=n
+CONFIG_ETH_USE_SPI_ETHERNET=n
+
 # ---- H.264 V4L2 M2M encoder device (/dev/video11) ----
 # B 方案: 手动 V4L2 M2M 编码 (esp32p4_rtsp_demo 方式), 可用 V4L2 控件配 QP/GOP/码率
 CONFIG_ESP_VIDEO_ENABLE_HW_H264_VIDEO_DEVICE=y
 
+# ---- 抓拍: 硬件 JPEG 编码设备 (/dev/video10) ----
+# CH32 拍照请求 → 视频帧 (OUEV YUV420) → 硬件 JPEG 编码 (camera_capture 组件)
+CONFIG_ESP_VIDEO_ENABLE_HW_JPEG_ENC_VIDEO_DEVICE=y
+
+# ---- 视频编码路径: 直连 esp_h264 (不经 /dev/video11 V4L2 M2M) ----
+# /dev/video0 (CSI+ISP, OUEV) -> esp_h264_enc_process() -> 发送池 -> WebRTC
+# 参考 p4cam(ESP_CAM_AllInOne) 实测: 1080p25 P2P 22~27fps / 丢包 0。
+# ⚠️ 直连时 BITRATE 就是真实目标码率, 旧的 M2M_BITRATE(800K)/I_PERIOD(10) 是
+#    给 esp_video 2.3.0 "fps==GOP" 缺陷打的补丁, 在 h264_direct.c 里不适用。
+# 回滚: 置 n 重新编译即回到 V4L2 M2M 路径 (/dev/video11 仍保持使能)。
+CONFIG_ESP_WEBRTC_VIDEO_ENC_DIRECT=y
+
 # ---- ISP 3A (AE/AWB) Pipeline Controller ----
-# 关闭: B-1 灰白基线 (无 3A). 开启后 AWB 不工作 -> 浏览器画面纯绿.
+# P4 启用 ISP 3A pipeline（AE/AWB），夜视测光需要通过 V4L2 回读 AE 状态。
+# 历史备注（S3 移植来源）：关闭时画面为灰白基线；S3 上开启后 AWB 不工作会纯绿；P4 当前实测正常。
 CONFIG_ESP_VIDEO_ENABLE_ISP_PIPELINE_CONTROLLER=y
+# 软件 H.264 编解码关闭（只用硬件）
+CONFIG_VIDEO_DECODER_SW_H264_SUPPORT=n
+CONFIG_VIDEO_ENCODER_SW_H264_SUPPORT=n
 
 # WebRTC esp_peer DTLS-SRTP needs mbedTLS DTLS (IDF6/mbedTLS4.x)
 CONFIG_MBEDTLS_SSL_PROTO_DTLS=y
@@ -80,6 +128,47 @@ CONFIG_MBEDTLS_SSL_DTLS_SRTP=y
 # CRITICAL: GMTSSL1_1 makes IDF remove ssl_tls.c without adding port replacement -> link errors
 # CONFIG_MBEDTLS_SSL_PROTO_GMTSSL1_1 is not set
 
-
 CONFIG_CAMERA_SC2336_CUSTOMIZED_IPA_JSON_CONFIGURATION_FILE=y
 CONFIG_CAMERA_SC2336_CUSTOMIZED_IPA_JSON_CONFIGURATION_FILE_PATH="components/camera_config/sc2336_custom.json"
+
+# ---- VFS 槽位扩容 (默认 8 不够, 2026-02 抓拍回归修复) ----
+# 占用者: /dev/null + /dev/console + /dev/uart + /dev/secondary (console) +
+#         esp_video: /dev/video0 + /dev/video11 + /dev/video20 + /dev/video10 (JPEG) +
+#         spiffs (/spiffs, 拍照时挂载)
+# IDF v6 满槽时 esp_vfs_register_fs 直接 return ESP_ERR_NO_MEM 且不打日志 ->
+# JPEG 设备 (video10) 静默注册失败 -> esp_video_init fail1 整体失败 -> 相机全挂.
+# (且 fail1 回滚不彻底, 重试还会连环挂在 video20)
+CONFIG_VFS_MAX_COUNT=16
+
+# ---- COS 直传: 腾讯云证书链为 GlobalSign 交叉签名 (leaf <- Atlas R3 <- cross-signed R3(root R1)),
+# IDF 默认关闭交叉签名验证 -> "No matching trusted root certificate found" (2026-09 修复) ----
+CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_CROSS_SIGNED_VERIFY=y
+
+# ---- COS 直传 TLS 内存: mbedTLS 缓冲走 PSRAM (视频链路占用大量内部 DMA 内存,
+# TLS 握手曾挤爆 SDIO(WiFi C5) RX 缓冲 -> assert sdio_rx_get_buffer 崩溃, 2026-09 修复) ----
+CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y
+
+# ---- CPU 统计 (2026-10-20 修复文档): main/cpu_stats.c 每 30s 打印任务 CPU 占比 ----
+# 需要 trace facility + 运行时间统计; 时钟用 esp_timer (1MHz, 不受 DFS 影响)
+CONFIG_FREERTOS_USE_TRACE_FACILITY=y
+CONFIG_FREERTOS_USE_STATS_FORMATTING_FUNCTIONS=y
+CONFIG_FREERTOS_VTASKLIST_INCLUDE_COREID=y
+CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=y
+CONFIG_FREERTOS_RUN_TIME_STATS_USING_ESP_TIMER=y
+CONFIG_FREERTOS_RUN_TIME_COUNTER_TYPE_U64=y
+
+# ---- rtc_peer (自研 WebRTC 栈, 移植自 p4cam) ----
+# ENABLE = 编译整套源码; USE = 运行时接管信令与媒体发送 (替换 esp_peer)。
+# 2026-11-10 实机验证: 中继首帧 4.3s -> 1.3s, LAN P2P 0.85s。
+# 回退 = USE=n (完整回到 esp_peer 路径), 或 ENABLE=n (连源码都不编译)。
+CONFIG_RTC_PEER_ENABLE=y
+CONFIG_RTC_PEER_USE=y
+# CONFIG_RTC_PEER_SELFTEST is not set
+
+# 2026-11-26: HTTPS OTA 期间给 C5 SDIO 收包留内部 DMA 余量
+# malloc ≤4KB 才强制内部（原 16KB），更大缓冲走 PSRAM
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=4096
+
+# 2026-11-26: HTTPS OTA 时内部 DMA RAM 不足（assert failed: sdio_rx_get_buffer）。
+# lwIP（pbuf / TCP 窗口 / PCB）改为优先从 PSRAM 分配，失败再回落内部 RAM。
+CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y

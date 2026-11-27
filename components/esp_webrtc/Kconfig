@@ -1,0 +1,25 @@
+menu "ESP WebRTC (P4 camera)"
+
+    config ESP_WEBRTC_VIDEO_ENC_DIRECT
+        bool "Use esp_h264 direct encoder (bypass /dev/video11 V4L2 M2M)"
+        default n
+        help
+            Use the esp_h264 hardware encoder API directly instead of the
+            /dev/video11 V4L2 M2M device.
+
+            Data path:
+              /dev/video0 (CSI+ISP, V4L2_PIX_FMT_YUV420 == O_UYY_E_VYY)
+                -> esp_h264_enc_process()
+                -> send pool -> WebRTC (RTP/DTLS/SRTP)
+
+            Compared with the V4L2 M2M path:
+              - one V4L2 layer and 4 driver output buffers less;
+              - the configured bitrate is the REAL target bitrate
+                (the old 800K/GOP10 values are a workaround for the
+                 esp_video 2.3.0 "fps == GOP" defect and do not apply here);
+              - runtime bitrate changes really take effect, so the weak
+                network ABR (AIMD) actually works.
+
+            Rollback: unset this option and rebuild -> back to V4L2 M2M.
+
+endmenu

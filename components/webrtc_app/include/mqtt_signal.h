@@ -35,6 +35,13 @@ void mqtt_signal_on_connected(void);
  */
 void mqtt_signal_on_data(const char *topic, const char *data);
 
+/**
+ * @brief 本次 join 是否声明中继模式 (浏览器 iceTransportPolicy=relay)
+ * relay=true: 设备只用 STUN(srflx), 由浏览器侧 TURN 中继;
+ * relay=false: P2P 模式, 设备 STUN+TURN 双保险。
+ */
+bool mqtt_signal_relay_only(void);
+
 #ifdef __cplusplus
 }
 #endif

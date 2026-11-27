@@ -230,6 +230,27 @@ int esp_webrtc_set_event_handler(esp_webrtc_handle_t rtc_handle, esp_webrtc_even
 int esp_webrtc_enable_peer_connection(esp_webrtc_handle_t rtc_handle, bool enable);
 
 /**
+ * @brief  Override ICE server list for the next peer connection
+ *
+ * Must be called when no peer connection is alive (after
+ * `esp_webrtc_enable_peer_connection(false)`). Used to switch between
+ * P2P (STUN+TURN) and relay (STUN only -> device uses srflx, browser uses TURN)
+ * without rebuilding the whole WebRTC handle.
+ *
+ * @param[in]  rtc_handle  WebRTC handle
+ * @param[in]  servers     Server list (deep copied)
+ * @param[in]  num         Server count
+ *
+ * @return
+ *      - ESP_PEER_ERR_NONE         On success
+ *      - ESP_PEER_ERR_INVALID_ARG  Invalid argument
+ *      - ESP_PEER_ERR_WRONG_STATE  Peer connection still alive
+ *      - ESP_PEER_ERR_NO_MEM       Not enough memory
+ */
+int esp_webrtc_set_ice_servers(esp_webrtc_handle_t rtc_handle,
+                               esp_peer_ice_server_cfg_t *servers, int num);
+
+/**
  * @brief  Set audio capture bitrate (specially for audio encoder)
  *
  * @param[in]  rtc_handle  WebRTC handle

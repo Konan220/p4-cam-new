@@ -4,12 +4,37 @@ dependencies:
     version: '>=5.4'
   # WiFi (esp_wifi_remote + esp_hosted 后端, SDIO 到 C5 协处理器)
   # NOTE: esp-extconn 已移除 — 与 esp-hosted 冲突 (官方文档要求)
-  espressif/esp_wifi_remote: ^1.6.3
+  # 2026-10-27: ^1.6.3 收敛为 exact 1.6.3，避免重建 lock 时升级到 1.7+ 破坏与
+  #   esp_hosted 2.12.6 / C5 从机固件的配对。
+  espressif/esp_wifi_remote: "1.6.3"
   # WebRTC 官方组件 (esp_webrtc/webrtc_utils/media_lib_utils/av_render 为本地 components/)
   espressif/esp_capture: "^1.0"
-  espressif/esp_video: "^2.3"
+  # ⚠️ 2026-10-16 收敛 "^2.3" → "~2.3.0": "^2.3" 会解析到 esp_video 2.5.0, 其清单含
+  #   $CONFIG{ESP_VIDEO_USE_CUSTOMIZED_ESP_H264_VERSION} 条件 (需 esp_h264 1.4.*) →
+  #   组件管理器 reconfigure 报 "Missing required kconfig option" 死循环;
+  #   本工程依赖链已锁定 esp_h264 1.3.0, 故限定实测版 2.3.x
+  espressif/esp_video: "~2.3.0"
   espressif/esp_peer: "^1.5.3"
   espressif/esp_cam_sensor: "^2.3"
   espressif/media_lib_sal: "*"
   # cJSON
   espressif/cjson: "^1.7.17"
+  # ---- 2026-10-16 依赖冻结（测试期不随注册中心升级）----
+  # 背景: 本次 reconfigure 全量重解依赖时, 以下组件被自动升级到最新版
+  #   (如 esp_hosted 2.12.6→2.13.0 会影响 C5 从机配对; esp-sr 2.4.7→2.6.0 改 Kconfig)。
+  # P4 处于测试期, 需保持 9 月底实测的依赖集, 故以 exact 版本冻结;
+  # 待测试验收后再统一评估升级。
+  espressif/dl_fft: "0.6.0"
+  espressif/eppp_link: "1.1.5"
+  espressif/esp-sr: "2.4.7"
+  espressif/esp-dsp: "1.8.0"
+  espressif/esp_hosted: "2.12.6"
+  espressif/esp_muxer: "1.2.2"
+  espressif/esp_sccb_intf: "0.0.8"
+  espressif/esp_video_codec: "0.5.5"
+  espressif/gmf_audio: "1.0.1"
+  espressif/gmf_core: "1.0.0"
+  espressif/gmf_video: "1.0.1"
+  espressif/usb: "1.4.0"
+  espressif/usb_host_uvc: "2.5.0"
+  espressif/wifi_remote_over_eppp: "0.3.2"

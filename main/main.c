@@ -13,12 +13,24 @@ static void main_task(void *pvParameters) {
     // 1. 初始化 NVSKV
     nvskv_init();
 
-    // 2. 初始化 UART1 (IO22-TX/IO23-RX, 与 MCU 交换 JSON) 并设置接收回调
-    if (init_uart1(uart1_rx_callback) != 0) {
-        ESP_LOGE("UART1", "Failed to initialize UART1");
-    } else {
-        uart1_send_str("UART1 Ready!\n");
-    }
+    // 2. 初始化 MCU 通道（组件 mcu_link 独占 uart1：IO22-TX/IO23-RX，JSON 行协议）
+    //    含收行回调注册 + 后台任务（time 定时下发 H1-B + confirm 对账 §5-A + confirm 超时静默清理）
+    mcu_link_init();
+    // 2.1 上行监听：未消费的 MCU 行镜像给 BLE（App 蓝牙调试；策略留在 app 层）
+    mcu_link_set_uplink_sink(mcu_raw_uplink_handler);
+    // 2.1b 上行业务消费：capture 拍照请求 → 视频帧抓拍；OTA 应答（ota_ready/OtaNum/…）
+    //      转发 mcu_ota_on_reply 内部消费（均不上云、不镜像 BLE）
+    mcu_link_set_uplink_consumer(mcu_uplink_consumer);
+    // 2.2 CH32 OTA 中继（v3.25 mcuOta 协议）：仅初始化状态，无回调注册
+    mcu_ota_init();
+    // 2.2b P4 自升级（target=esp32）：注册 httpOta 状态回调（断链修复 2026-09-13；
+    //       不注册则 start_ota_update_with_url 直接失败）
+    ota_p4_init();
+    // 2.3 拍照：抓拍组件（帧钩子 + photo 事件 + 分片回传 + COS 直传）
+    //     JPEG 编码器 /dev/video10 懒初始化（首次拍照时才 open）
+    camera_capture_init();
+    // 2.4 COS 上传：拍照后自动请求临时密钥并 HTTPS 直传（cos_upload 组件）
+    cos_upload_init();
 
     // 3. 先初始化 BLE —— 建立 ESP-Hosted 链接并启动蓝牙广播。
     //    ⚠️ 必须放在 init_wifi 之前：init_wifi 内部会等待 WiFi 连接结果（有限超时），
@@ -35,6 +47,11 @@ static void main_task(void *pvParameters) {
     // 5. 启动 WiFi 状态监控（未配置 ssid 时自动退出）
     wifi_reconnect_task();
 
+    // 6. 启动 CPU 统计（每 30s 打印任务 CPU 占比，验证双核绑核）
+    cpu_stats_start();
+    // 6.1 启动片内温度打印（每 30s 打印 P4 core 温度）
+    temp_monitor_start();
+
     ESP_LOGI("RAM", "Free heap: %d", esp_get_free_heap_size());
     ESP_LOGI("APP", "Firmware version: %s", FIRMWARE_VERSION);
     ESP_LOGI("NVS", "设备名称: %s", ble_get_device_name());
@@ -42,8 +59,12 @@ static void main_task(void *pvParameters) {
     vTaskDelete(NULL);
 }
 
+/* main/stun_guard.c：链接期 --wrap 的 STUN 解析守卫，确保对象被提前拉入 */
+extern void stun_guard_link_anchor(void);
+
 void app_main(void) {
     ESP_LOGI("MAIN", "System starting...");
+    stun_guard_link_anchor();
     xTaskCreate(main_task, "main_task", 16 * 1024, NULL, 5, NULL);
 
     while (1) {

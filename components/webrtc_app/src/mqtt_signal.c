@@ -8,7 +8,7 @@
  *   (2026-08-24 由 webrtc/{room}/to_dev + to_web 统一迁移到 device/{room}/cmd + event)
  *
  * 说明 (不再自建 MQTT 连接):
- *   复用 mqttClient 组件的唯一连接 (broker 由 MQTT_BROKER_URI 配置, 当前 1.15.105.86).
+ *   复用 mqttClient 组件的唯一连接 (broker 由 MQTT_BROKER_URI 配置, 当前 mqtt.service.dingdingyu.cn).
  *   - 连接事件由 main 的 mqtt_event_handler_cb 转发 -> mqtt_signal_on_connected()
  *   - 收包由 mqtt_event_handler_cb 按消息 type 路由 (join/answer/candidate/bye/night/led
  *     -> mqtt_signal_on_data(), 其余业务 -> analysis_mqtt_data())
@@ -20,12 +20,17 @@
 #include <stdio.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/queue.h"
 #include "esp_log.h"
 #include "cJSON.h"
 #include "esp_peer_signaling.h"
 #include "mqtt_signal.h"
 #include "mqttClient.h"
 #include "night_mode.h"
+#include "webrtc_app.h"
+#if CONFIG_RTC_PEER_USE
+#include "rtc_link.h"
+#endif
 
 #define TAG "MQTT_SIG"
 
@@ -41,6 +46,51 @@ typedef struct {
 } mqtt_sig_t;
 
 static mqtt_sig_t *s_sig = NULL;        /* 单实例 (本项目仅一个 WebRTC 信令) */
+/* 本次 join 是否要求等待 relay 候选再发 offer (默认 true 兼容旧客户端/App) */
+static bool s_join_relay_only = true;
+
+bool mqtt_signal_relay_only(void)
+{
+    return s_join_relay_only;
+}
+
+/* ==================== 信令队列 (2026-10-20 修复文档) ====================
+ * MQTT 回调只负责入队, 由独立 sig_proc 任务 (CPU0) 处理 SDP/候选。
+ * 双客户端/多网卡 PC 的候选突发会瞬间涌进 10+ 条消息, 直接在 MQTT 事件任务里
+ * 处理会阻塞后续 MQTT 消息; 队列满时丢最旧, 保证新的 answer/关键 candidate 能进来。 */
+#define SIG_Q_LEN 32
+static QueueHandle_t s_sig_q = NULL;
+static TaskHandle_t  s_sig_task = NULL;
+
+static void mqtt_signal_handle_data(const char *data);
+
+static void sig_proc_task(void *arg)
+{
+    (void)arg;
+    char *msg = NULL;
+    while (1) {
+        if (xQueueReceive(s_sig_q, &msg, portMAX_DELAY) == pdTRUE) {
+            if (msg) {
+                mqtt_signal_handle_data(msg);
+                free(msg);
+                msg = NULL;
+            }
+        }
+    }
+}
+
+static void sig_queue_init(void)
+{
+    if (s_sig_q == NULL) {
+        s_sig_q = xQueueCreate(SIG_Q_LEN, sizeof(char *));
+    }
+    if (s_sig_task == NULL && s_sig_q != NULL) {
+        if (xTaskCreatePinnedToCore(sig_proc_task, "sig_proc", 8 * 1024, NULL, 6, &s_sig_task, 0) != pdPASS) {
+            ESP_LOGE(TAG, "failed to create sig_proc task");
+            s_sig_task = NULL;
+        }
+    }
+}
 
 /* ==================== 消息转发 (esp_peer -> MQTT) ==================== */
 static void mqtt_sig_pub(mqtt_sig_t *sig, const char *json)
@@ -54,8 +104,18 @@ static void mqtt_sig_pub(mqtt_sig_t *sig, const char *json)
     }
 }
 
-/* send_msg: 把 esp_peer 要发的信令消息转成 MQTT JSON 发出 */
-static int mqtt_sig_send_msg(esp_peer_signaling_handle_t h, esp_peer_signaling_msg_t *msg)
+#if CONFIG_RTC_PEER_USE
+/* rtc_peer 的发布回注: offer / relay candidate / bye 全部走同一个 MQTT 主题。
+ * (rtc_link 不直接依赖 mqttClient, 由本层注入) */
+static void rtc_link_pub_cb(const char *json)
+{
+    if (s_sig != NULL) {
+        mqtt_sig_pub(s_sig, json);
+    }
+}
+#endif
+
+/* send_msg: 把 esp_peer 要发的信令消息转成 MQTT JSON 发出 */static int mqtt_sig_send_msg(esp_peer_signaling_handle_t h, esp_peer_signaling_msg_t *msg)
 {
     mqtt_sig_t *sig = (mqtt_sig_t *)h;
     if (sig == NULL || msg == NULL) {
@@ -65,9 +125,29 @@ static int mqtt_sig_send_msg(esp_peer_signaling_handle_t h, esp_peer_signaling_m
     switch (msg->type) {
     case ESP_PEER_SIGNALING_MSG_SDP: {
         /* 设备侧是 offer (浏览器是 answer), 原样转发 SDP */
+        const char *sdp = (const char *)msg->data;
+        /* relay 兜底 (2026-10-09 S3 引入, 本次对齐): esp_peer gather 时序竞态下
+         * offer 偶尔缺 "typ relay" 候选 (TURN 分配成功回调已打但 SDP 未包含)
+         * → 跨网(蜂窝)对端拿不到设备中继地址, 只能打洞必失败。
+         * 处理: 缺 relay 且允许重试 → 吞掉本次 offer (不发), 由 webrtc_app
+         * 异步重建触发新一轮 gather; 重试耗尽/无法重建 → 强发保底。
+         * ⚠️ 2026-10-26: 仅当本次 join 声明 relay=true 时才执行该兜底。
+         * P2P 模式 (relay=false) host/srflx 候选就够, 强制等 relay 会连吞两次
+         * offer + 重建, 白加 ~1.4s 首帧延迟。未带 relay 字段的旧客户端 (App)
+         * 默认 true, 保持原行为。 */
+        if (sdp && s_join_relay_only &&
+                strstr(sdp, "typ relay") == NULL && strstr(sdp, "typ srflx") == NULL) {
+            if (webrtc_app_offer_wants_renegotiate()) {
+                ESP_LOGW(TAG, "offer 缺 relay 候选 -> 吞掉, 触发重协商重建");
+                return 0;   /* 不发送, 等重建后的新 offer */
+            }
+            ESP_LOGW(TAG, "offer 缺 relay 候选 (重试耗尽/重建中) -> 强发保底");
+        } else if (sdp) {
+            webrtc_app_offer_relay_ok();
+        }
         cJSON *root = cJSON_CreateObject();
         cJSON_AddStringToObject(root, "type", "offer");
-        cJSON_AddStringToObject(root, "sdp", (const char *)msg->data);
+        cJSON_AddStringToObject(root, "sdp", sdp);
         json = cJSON_PrintUnformatted(root);
         cJSON_Delete(root);
         break;
@@ -128,15 +208,40 @@ void mqtt_signal_on_connected(void)
     mqtt_signal_connected_notify();
 }
 
-/* 收到发往 device/{room}/cmd 的信令消息 (由 main 的 mqtt_event_handler_cb 按 type 路由) */
+/* 收到发往 device/{room}/cmd 的信令消息 (由 main 的 mqtt_event_handler_cb 按 type 路由)
+ * 2026-10-20: 只入队 (不阻塞 MQTT 任务), 实际处理在 sig_proc 任务。 */
 void mqtt_signal_on_data(const char *topic, const char *data)
+{
+    (void)topic;
+    if (data == NULL || s_sig_q == NULL) {
+        return;
+    }
+    char *copy = strdup(data);
+    if (copy == NULL) {
+        ESP_LOGW(TAG, "signaling queue OOM, drop message");
+        return;
+    }
+    if (xQueueSend(s_sig_q, &copy, 0) != pdPASS) {
+        /* 队列满: 丢最旧 (堆分配临时缓冲), 保证新 answer/candidate 能进来 */
+        char *old = NULL;
+        if (xQueueReceive(s_sig_q, &old, 0) == pdTRUE && old) {
+            free(old);
+        }
+        ESP_LOGW(TAG, "信令队列满 (%d), 丢弃最旧消息", SIG_Q_LEN);
+        if (xQueueSend(s_sig_q, &copy, 0) != pdPASS) {
+            free(copy);
+        }
+    }
+}
+
+static void mqtt_signal_handle_data(const char *data)
 {
     mqtt_sig_t *sig = s_sig;
     if (sig == NULL || data == NULL) {
         return;
     }
     /* 信令消息含完整 SDP/ICE, 降为 DEBUG 避免刷屏 */
-    ESP_LOGD(TAG, "[MQTT] recv %s: %s", topic ? topic : "device/{room}/cmd", data);
+    ESP_LOGD(TAG, "[MQTT] recv %s: %s", "device/{room}/cmd", data);
     cJSON *root = cJSON_Parse(data);
     if (!root) {
         ESP_LOGW(TAG, "MQTT JSON parse failed");
@@ -145,36 +250,64 @@ void mqtt_signal_on_data(const char *topic, const char *data)
     cJSON *type = cJSON_GetObjectItem(root, "type");
     if (type && type->valuestring) {
         if (strcmp(type->valuestring, "join") == 0) {
-            /* 浏览器 join -> CUSTOMIZED("join") */
+            /* 浏览器 join -> CUSTOMIZED("join")
+             * relay 字段: true=等待 TURN relay 候选再发 offer (跨网必需);
+             * false=P2P, host/srflx 就够, 立即发 offer 省 ~1.4s。
+             * 旧客户端不带该字段 -> 默认 true 保持兼容。 */
+            cJSON *relay = cJSON_GetObjectItem(root, "relay");
+            if (relay && (cJSON_IsBool(relay) || cJSON_IsNumber(relay))) {
+                s_join_relay_only = cJSON_IsTrue(relay) || (cJSON_IsNumber(relay) && relay->valueint != 0);
+            } else {
+                s_join_relay_only = true;
+            }
+            ESP_LOGI(TAG, "join relay_only=%d", (int)s_join_relay_only);
+#if CONFIG_RTC_PEER_USE
+            /* rtc_peer 路径: join 直接建会话 (内部先做 TURN Allocate 再发 offer) */
+            rtc_link_on_join();
+#else
             esp_peer_signaling_msg_t m = {
                 .type = ESP_PEER_SIGNALING_MSG_CUSTOMIZED,
                 .data = (uint8_t *)"join",
                 .size = 4,
             };
             if (sig->cfg.on_msg) sig->cfg.on_msg(&m, sig->cfg.ctx);
+#endif
         } else if (strcmp(type->valuestring, "answer") == 0) {
             cJSON *sdp = cJSON_GetObjectItem(root, "sdp");
             if (sdp && sdp->valuestring) {
+#if CONFIG_RTC_PEER_USE
+                rtc_link_on_answer(sdp->valuestring);
+#else
                 esp_peer_signaling_msg_t m = {
                     .type = ESP_PEER_SIGNALING_MSG_SDP,
                     .data = (uint8_t *)sdp->valuestring,
                     .size = (int)strlen(sdp->valuestring),
                 };
                 if (sig->cfg.on_msg) sig->cfg.on_msg(&m, sig->cfg.ctx);
+#endif
             }
         } else if (strcmp(type->valuestring, "candidate") == 0) {
             cJSON *cand = cJSON_GetObjectItem(root, "candidate");
             if (cand && cand->valuestring) {
+#if CONFIG_RTC_PEER_USE
+                rtc_link_on_candidate(cand->valuestring);
+#else
                 esp_peer_signaling_msg_t m = {
                     .type = ESP_PEER_SIGNALING_MSG_CANDIDATE,
                     .data = (uint8_t *)cand->valuestring,
                     .size = (int)strlen(cand->valuestring),
                 };
                 if (sig->cfg.on_msg) sig->cfg.on_msg(&m, sig->cfg.ctx);
+#endif
             }
         } else if (strcmp(type->valuestring, "night") == 0) {
-            /* 夜视模式: {"type":"night","enable":true|false} -> 补光灯 + ISP 增强 */
+            /* 夜视模式: {"type":"night","enable":true|false[,"force":true|false]}
+             *   enable=true            -> 启用夜视: 按环境光自动切 黑白+红外 / 彩色
+             *   enable=true + force    -> 强制夜视: 不测光, 红外常开 + 固定黑白 (force 隐含 enable)
+             *   enable=false           -> 关闭夜视, 立即恢复白天彩色 (红外灯灭)
+             * 详见 night_mode.h */
             cJSON *enable = cJSON_GetObjectItem(root, "enable");
+            cJSON *force = cJSON_GetObjectItem(root, "force");
             bool on = false;
             if (enable) {
                 if (cJSON_IsBool(enable)) {
@@ -183,9 +316,17 @@ void mqtt_signal_on_data(const char *topic, const char *data)
                     on = (enable->valueint != 0);
                 }
             }
-            night_mode_set(on);
+            bool force_on = false;
+            if (force) {
+                if (cJSON_IsBool(force)) {
+                    force_on = cJSON_IsTrue(force);
+                } else if (cJSON_IsNumber(force)) {
+                    force_on = (force->valueint != 0);
+                }
+            }
+            night_mode_set(on, force_on);
         } else if (strcmp(type->valuestring, "led") == 0) {
-            /* 独立 LED 灯开关: {"type":"led","enable":true|false} -> 仅控制补光灯 GPIO23 */
+            /* WS2812 白光补光灯: {"type":"led","enable":true|false} -> IO29 x5 全白/熄灭 (亮=画面按白天显示) */
             cJSON *enable = cJSON_GetObjectItem(root, "enable");
             bool on = false;
             if (enable) {
@@ -201,12 +342,16 @@ void mqtt_signal_on_data(const char *topic, const char *data)
              * {"type":"bye"} -> CUSTOMIZED("bye"), 上层异步断开清理.
              * 浏览器 LWT (断线/刷新/关闭) 也会自动发 bye, 设备端及时清理,
              * 避免旧连接残留导致后续 join 重建复用旧 pc/SRTP 密钥 -> 绿屏. */
+#if CONFIG_RTC_PEER_USE
+            rtc_link_on_bye();
+#else
             esp_peer_signaling_msg_t m = {
                 .type = ESP_PEER_SIGNALING_MSG_CUSTOMIZED,
                 .data = (uint8_t *)"bye",
                 .size = 3,
             };
             if (sig->cfg.on_msg) sig->cfg.on_msg(&m, sig->cfg.ctx);
+#endif
         }
     }
     cJSON_Delete(root);
@@ -228,7 +373,18 @@ static int mqtt_sig_start(esp_peer_signaling_cfg_t *cfg, esp_peer_signaling_hand
     if (sig == NULL) {
         return -1;
     }
+    /* 信令队列 + sig_proc 任务 (CPU0) */
+    sig_queue_init();
+    if (s_sig_q == NULL) {
+        ESP_LOGE(TAG, "failed to create signaling queue");
+        free(sig);
+        return -1;
+    }
     sig->cfg = *cfg;
+#if CONFIG_RTC_PEER_USE
+    /* 把 MQTT 发布通道注入 rtc_link (offer/candidate/bye 都由它发出) */
+    rtc_link_set_publish(rtc_link_pub_cb);
+#endif
     /* 从 extra_cfg 读 room_id */
     if (cfg->extra_cfg && cfg->extra_size >= sizeof(mqtt_signal_cfg_t)) {
         mqtt_signal_cfg_t *sc = (mqtt_signal_cfg_t *)cfg->extra_cfg;

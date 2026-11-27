@@ -52,6 +52,15 @@
            line-height: 1.6; background: var(--input-bg); border: 1px solid var(--border); border-radius: 10px;
            padding: 10px 12px; min-height: 20px; word-break: break-all; }
   .hint { font-size: 12px; color: #5b7089; margin-top: 5px; line-height: 1.5; }
+  /* 芯片温度行 (P4 片内 TSENS, 经 DEBUG/{id} 回包) */
+  .temp-row { display: flex; align-items: center; gap: 10px; margin-top: 12px; }
+  .temp-label { font-size: 12px; color: var(--sub); font-weight: 600; letter-spacing: .4px; }
+  .temp-val { font-size: 15px; font-weight: 700; color: #7dd3fc;
+              font-family: 'Cascadia Code', Consolas, monospace; }
+  .temp-val.warn { color: #fbbf24; } .temp-val.err { color: var(--red); font-size: 12px; font-weight: 600; }
+  .btn-temp { margin-left: auto; padding: 6px 14px; font-size: 12px; border-radius: 8px;
+              border: 1px solid var(--border); background: var(--input-bg); color: var(--text); cursor: pointer; }
+  .btn-temp:hover { border-color: var(--accent); color: var(--accent); }
   video { width: 100%; max-width: 560px; border-radius: 14px; background: #000; border: 1px solid var(--border);
           display: none; aspect-ratio: 16 / 9; object-fit: contain; box-shadow: 0 10px 30px rgba(0,0,0,.35); }
   .dbg-toggle { font-size: 12px; color: var(--sub); cursor: pointer; margin-top: 14px; user-select: none; }
@@ -70,12 +79,12 @@
   <div class="card">
     <div class="field">
       <label>房间号 (设备 ID)</label>
-      <input type="text" id="room" value="DDY_3CDC7593854E" placeholder="DDY_XXXXXXXXXXXX 或完整主题">
+      <input type="text" id="room" value="DDY_3CDC75939DBE" placeholder="DDY_XXXXXXXXXXXX 或完整主题">
       <div class="hint">可填裸 ID 或完整主题，如 device/DDY_xxx/cmd</div>
     </div>
     <div class="field">
       <label>MQTT WebSocket 地址</label>
-      <input type="text" id="wsUrl" value="ws://1.15.105.86:8083/mqtt">
+      <input type="text" id="wsUrl" value="ws://118.195.165.43:8083/mqtt">
     </div>
     <div class="row">
       <button id="btnConnect" class="btn">连接</button>
@@ -94,7 +103,7 @@
     <div class="field switch-row">
       <div>
         <div class="switch-title">夜视模式</div>
-        <div class="hint">黑白画面 + 补光灯自动控制 (暗环境自动开灯)</div>
+        <div class="hint">黑白画面 + 红外补光 (IO28, 按环境光自动开关)</div>
       </div>
       <label class="switch">
         <input type="checkbox" id="chkNight"><span class="track"></span>
@@ -103,7 +112,7 @@
     <div class="field switch-row">
       <div>
         <div class="switch-title">LED 灯</div>
-        <div class="hint">手动控制补光灯 (白光 LED, 独立于夜视模式)</div>
+        <div class="hint">WS2812 白光补光灯 (5 颗, 手动开关, 独立于夜视)</div>
       </div>
       <label class="switch">
         <input type="checkbox" id="chkLed"><span class="track"></span>
@@ -111,6 +120,11 @@
     </div>
     <div id="status" class="status"></div>
     <div id="stats" class="stats">--</div>
+    <div class="temp-row">
+      <span class="temp-label">芯片温度 (P4 core)</span>
+      <span id="tempVal" class="temp-val">--</span>
+      <button id="btnTemp" class="btn-temp">刷新</button>
+    </div>
   </div>
 
   <video id="video" autoplay playsinline muted controls></video>
@@ -120,11 +134,20 @@
   <div class="dbg-toggle" onclick="document.getElementById('dbgPanel').classList.toggle('show')">&#9654; WebRTC 调试面板</div>
   <div id="dbgPanel"></div>
 
-  <script src="https://unpkg.com/mqtt/dist/mqtt.min.js"></script>
+  <!-- MQTT 库: 本地优先 (无外网/被墙也能用), 缺失才回退 CDN -->
+  <script src="mqtt.min.js"></script>
+  <script>
+    if (typeof mqtt === 'undefined') {
+      document.write('<script src="https://unpkg.com/mqtt/dist/mqtt.min.js"><\/script>');
+    }
+  </script>
   <script>
     'use strict';
     const $ = id => document.getElementById(id);
     const roomEl = $('room'), wsUrlEl = $('wsUrl');
+    // IoT 账号/密码 = 设备 fullNo (与设备端 MQTT/TURN 凭据一致)
+    const IOT_USER = 'DDY_3CDC75939DBE';
+    const IOT_PASS = 'DDY_3CDC75939DBE';
     let video = $('video');   // 切换/断开时会重建 video 元素 (强制全新解码会话)
     const statusEl = $('status'), btnConnect = $('btnConnect'), btnStop = $('btnStop');
 
@@ -134,6 +157,19 @@
       const talkOn = () => {
         // 用户手势 = 解锁 autoplay: 解除 video muted 以播放设备端声音
         if (video && video.muted) video.muted = false;
+        if (!window._audioStream && navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
+          // 按需申请麦克风 (不阻塞建连/首帧); 设备语音关闭时仅本地生效
+          navigator.mediaDevices.getUserMedia({ audio: true }).then(s => {
+            window._audioStream = s;
+            s.getAudioTracks().forEach(t => t.enabled = true);
+            btnTalk.style.background = '#dc2626';
+            btnTalk.textContent = '🔴 对讲中...';
+          }).catch(e => {
+            console.log('[AUDIO] mic unavailable:', e.message);
+            setStatus('麦克风不可用 (仅视频, 对讲关闭)', 'err');
+          });
+          return;
+        }
         if (window._audioStream) {
           window._audioStream.getAudioTracks().forEach(t => t.enabled = true);
           btnTalk.style.background = '#dc2626';
@@ -188,6 +224,13 @@
     let joinTimer = null;        // join 超时重发定时器
     let joinRetries = 0;         // join 重发次数
     let pcRetryCount = 0;        // WebRTC 连接失败自动重连计数
+    /* 信令半开时的强制重建次数上限 (收到 offer / 用户点连接后清零)。
+     * ⚠️ 旧实现是「只重建一次」(hardResetDone 布尔): 设备重启窗口里第一次重建必然
+     * 也拿不到 offer, 第二次到达 6s 检查点时被该布尔挡住直接 return, 而 joinTimer
+     * 又没有 clear —— 页面就永久停在「MQTT 已连接，请求设备 offer...」, 用户感知
+     * 就是「怎么一直连不上/特别慢」。改成计数 + 上限, 每轮都能真正重建。 */
+    let hardResetCount = 0;
+    const HARD_RESET_MAX = 3;
     let currentRoom = null;      // connect() 归一化后的房间号, 所有发布主题统一用它
 
     // 统一生成下发主题 device/{room}/cmd (2026-08-24 由 webrtc/{room}/to_dev 迁移):
@@ -198,10 +241,130 @@
       return 'device/' + (currentRoom || normalizeRoom(roomEl.value)) + '/cmd';
     }
 
-    const ICE_SERVERS = [
-      { urls: 'stun:1.15.105.86:3478' },
-      { urls: 'turn:1.15.105.86:3478', username: 'admin', credential: '123456' }
-    ];
+    // join 携带传输模式提示: relay=true 时设备等待 TURN relay 候选再发 offer
+    // (跨网必需); P2P 直接发 offer, 避免设备连吞两次 offer 重建 (~1.4s)
+    function joinPayload() {
+      const mode = document.querySelector('input[name="transport"]:checked')?.value || 'p2p';
+      return { type: 'join', relay: mode === 'relay' };
+    }
+
+    // 过滤对 P4(esp_peer) 无意义/必然失败的候选: 回环、IPv6、mDNS、TCP host.
+    // 设备端远端候选上限 10, 无用候选会挤掉真正的 relay/host 候选.
+    function isUselessCandidate(c) {
+      const p = c.split(' ');
+      if (p.length < 8 || p[6] !== 'typ') return false;
+      const proto = p[2];
+      const addr = p[4];
+      const typ = p[7];
+      if (addr === '127.0.0.1' || addr === '0.0.0.0' || addr === '::1' || addr === '::') {
+        return true;
+      }
+      if (addr.endsWith('.local')) return true;
+      if (addr.includes(':')) return true; // IPv6 P2P 未启用
+      if (typ !== 'relay' && proto === 'tcp') return true; // ICE TCP 不支持
+      if (typ === 'host' && addr.startsWith('169.254.')) return true;
+      return false;
+    }
+
+    // === 芯片温度 ===
+    // 发 {"type":"temp"} 到设备 cmd 主题, 设备回包到 DEBUG/{设备ID}:
+    //   {"type":"temp","core":"p4","ok":true,"celsius":39.3,"min":38.1,"max":41.2}
+    // C5 协处理器没有温度 RPC, 只报 P4 片内温度 (见 docs.md §23)
+    let tempTimer = null;      // 10s 自动刷新
+    let tempAwaiting = 0;      // 等待回包的请求时间戳 (0 = 不在等)
+
+    function debugTopic() {
+      return 'DEBUG/' + (currentRoom || normalizeRoom(roomEl.value));
+    }
+
+    function renderTemp(msg) {
+      const el = $('tempVal');
+      if (!msg || !msg.ok || typeof msg.celsius !== 'number') {
+        el.textContent = '--';
+        el.className = 'temp-val err';
+        return;
+      }
+      const c = msg.celsius;
+      const cls = c >= 85 ? 'err' : c >= 70 ? 'warn' : '';
+      const range = (typeof msg.min === 'number')
+        ? ' (' + msg.min.toFixed(1) + '~' + msg.max.toFixed(1) + ')' : '';
+      el.textContent = c.toFixed(1) + ' °C' + range;
+      el.className = 'temp-val' + (cls ? ' ' + cls : '');
+      el.title = 'P4 片内温度; 括号内为开机以来最低~最高';
+    }
+
+    function renderTempErr(text) {
+      const el = $('tempVal');
+      el.textContent = text || '--';
+      el.className = 'temp-val err';
+    }
+
+    function requestTemp() {
+      if (!(mqttClient && mqttClient.connected)) {
+        renderTempErr('MQTT 未连接');
+        return;
+      }
+      const reqTs = Date.now();
+      tempAwaiting = reqTs;
+      pub(devTopic(), { type: 'temp' });
+      // 2s 无回包: 设备离线 / 固件没有 temp 接口 / 未授权订阅 DEBUG
+      setTimeout(() => {
+        if (tempAwaiting === reqTs) {
+          tempAwaiting = 0;
+          renderTempErr('无响应');
+        }
+      }, 2000);
+    }
+
+    function handleDebug(msg) {
+      if (msg && msg.type === 'temp') {
+        tempAwaiting = 0;
+        renderTemp(msg);
+      } else {
+        console.log('[DEBUG]', msg);   // 其它调试回包 (time/heap/tasks...) 只看日志
+      }
+    }
+
+    $('btnTemp').onclick = requestTemp;
+
+    // ICE 服务器 (2026-10-26: 设备端 TURN 已切生产 118.195.165.43)
+    // TURN 凭据 = 设备 fullNo (后端配网下发 TURN_USER/TURN_PASS = fullNo)
+    function iceServersFor(room) {
+      const user = room || normalizeRoom(roomEl.value) || IOT_USER;
+      const pass = user || IOT_PASS;
+      /* relay 模式优先 TURN/TCP: UDP TURN 在 ICE 刚连上时首包偶发丢失 ->
+       * DTLS 等 ClientHello 超时 1.2s 再重来。TCP 由传输层保证首包到达。 */
+      const mode = document.querySelector('input[name="transport"]:checked')?.value || 'p2p';
+      const turnUrl = mode === 'relay'
+        ? 'turn:118.195.165.43:3478?transport=tcp'
+        : 'turn:118.195.165.43:3478';
+      return [
+        { urls: 'stun:118.195.165.43:3478' },
+        { urls: turnUrl, username: user, credential: pass }
+      ];
+    }
+
+    // 首帧耗时统计: 连接点击 -> 连接建立 -> 首帧渲染 (window.__ff 可供自动化读取)
+    let ffClickTs = 0, ffConnTs = 0;
+    window.__ff = {};
+    function ffMarkFirstFrame() {
+      const t = performance.now();
+      window.__ff.firstFrame = t;
+      window.__ff.firstFrameMs = ffClickTs ? Math.round(t - ffClickTs) : null;
+      window.__ff.connectToFirstMs = ffConnTs ? Math.round(t - ffConnTs) : null;
+      const a = window.__ff.firstFrameMs != null ? (window.__ff.firstFrameMs / 1000).toFixed(2) + 's' : '?';
+      const b = window.__ff.connectToFirstMs != null ? (window.__ff.connectToFirstMs / 1000).toFixed(2) + 's' : '?';
+      setStatus('首帧 ' + a + '（连接 ' + b + '）', 'ok');
+      console.log('[FF] first-frame', JSON.stringify(window.__ff));
+    }
+    function watchFirstFrame() {
+      if (!video) return;
+      if (video.requestVideoFrameCallback) {
+        video.requestVideoFrameCallback(() => ffMarkFirstFrame());
+      } else {
+        video.addEventListener('loadeddata', () => ffMarkFirstFrame(), { once: true });
+      }
+    }
 
     function setStatus(msg, cls) {
       statusEl.textContent = msg;
@@ -246,11 +409,22 @@
 
           // 解码率自愈监控 (仅连接已建立时; 用瞬时解码率判断真实画面质量)
           // 对齐 demo: P2P 质量差 (NAT hairpin 丢包/参考链断) 先自动降级中继, 中继也差才刷新
+          // 2026-10-20 修复: 局域网直连 (LAN) 解码率低不再自动切 TURN —— 局域网 P2P 再差也比
+          // 绕公网 TURN 好 (TURN 多绕一圈、且受服务器带宽/2 限制); 只提示检查 5G 信号/距离。
           const drInst = parseFloat(instDr);
           if (!isNaN(drInst) && j.pcState === 'connected') {
             // 宽限期: 连接建立后 15s 内不判定降级 (设备首帧延迟)
             if (connGraceTs === 0) connGraceTs = Date.now();
             if (Date.now() - connGraceTs < 15 * 1000) { lowDrCount = 0; }
+            else if (j.isLan) {
+              lowDrCount = 0;
+              if (drInst >= 60) {
+                window.__lanLowWarned = false;
+              } else if (!window.__lanLowWarned) {
+                window.__lanLowWarned = true;
+                setStatus('局域网直连解码率偏低: 请检查 5G 信号/摄像头距离 (不会自动降级 TURN)', 'err');
+              }
+            }
             else if (drInst < 60) {
               lowDrCount++;
               if (lowDrCount >= 4 && Date.now() - lastAutoReload() > 5 * 60 * 1000) {
@@ -290,17 +464,17 @@
     }
 
     // 夜视模式: 发 {"type":"night","enable":bool} 到设备 (MQTT 信令通道, 无需 WebRTC 连接)
-    // 设备侧: 黑白画面 (饱和度=0) + 补光灯主动控制 (检测环境光, 暗自动开灯)
+    // 设备侧: 黑白画面 (饱和度=0) + 红外补光 (IO28, 按环境光自动开关); 固定夜视可发 force:true
     $('chkNight').addEventListener('change', function () {
       pub(devTopic(), { type: 'night', enable: this.checked });
-      setStatus(this.checked ? '已开启夜视模式 (黑白+自动补光灯)' : '已关闭夜视模式', 'ok');
+      setStatus(this.checked ? '已开启夜视模式 (黑白+红外补光自动)' : '已关闭夜视模式 (恢复彩色)', 'ok');
     });
 
-    // LED 灯开关: 发 {"type":"led","enable":bool} 到设备 (仅手动控制补光灯 GPIO23,
-    // 不进入夜视/不改 ISP, 手动优先于夜视自动补光)
+    // LED 灯开关: 发 {"type":"led","enable":bool} 到设备 (WS2812 x5 白光补光灯, 全白/熄灭,
+    // 独立于夜视状态)
     $('chkLed').addEventListener('change', function () {
       pub(devTopic(), { type: 'led', enable: this.checked });
-      setStatus(this.checked ? '已开启 LED 补光灯' : '已关闭 LED 补光灯', 'ok');
+      setStatus(this.checked ? '已开启补光灯 (WS2812 全白)' : '已关闭补光灯', 'ok');
     });
 
     // 传输模式选择由 setupPeer 读取: relay=iceTransportPolicy 'relay' / p2p='all'
@@ -321,11 +495,14 @@
       // 传输模式: relay=强制中继(TURN) / p2p=标准 ICE 'all' (host/srflx/relay 自动择优)
       const transMode = document.querySelector('input[name="transport"]:checked')?.value || 'p2p';
       const icePolicy = transMode === 'p2p' ? 'all' : 'relay';
-      pc = new RTCPeerConnection({ iceServers: ICE_SERVERS, iceTransportPolicy: icePolicy });
+      const myPc = new RTCPeerConnection({ iceServers: iceServersFor(currentRoom), iceTransportPolicy: icePolicy });
+      pc = myPc;
       remoteDescriptionReady = false;
-      window.pc = pc; // 调试: 暴露 pc 供外部检查
-      pc._transportMode = transMode;
-      pc.ontrack = (ev) => {
+      window.pc = myPc; // 调试: 暴露 pc 供外部检查
+      myPc._transportMode = transMode;
+      myPc.ontrack = (ev) => {
+        // 旧 pc 的迟到 ontrack 不能覆盖新会话的 video/status (反复切换模式时会出现)
+        if (pc !== myPc) return;
         setStatus('音视频流已到达', 'ok');
         video.style.display = 'block';
         video.srcObject = ev.streams[0];
@@ -333,34 +510,44 @@
         try { video.playoutDelayHint = 0; } catch (e) {}
         // 显式播放: 页面自动连接(无用户手势)时确保 muted autoplay 生效
         video.play().then(() => {}).catch(() => {});
+        window.__ff.track = performance.now();
+        watchFirstFrame();
       };
       // 双向对讲: 麦克风流已由 connect() 初始化 (用户手势授权), 这里只负责加轨道
       if (window._audioStream) {
-        window._audioStream.getAudioTracks().forEach(t => pc.addTrack(t, window._audioStream));
+        window._audioStream.getAudioTracks().forEach(t => myPc.addTrack(t, window._audioStream));
       }
-      pc.onicecandidate = (ev) => {
-        if (ev.candidate) {
-          // 通用方法: 直接把候选发给设备 (esp_peer 会忽略无法解析的 mDNS host)
+      myPc.onicecandidate = (ev) => {
+        if (pc !== myPc) return;
+        if (ev.candidate && !isUselessCandidate(ev.candidate.candidate)) {
+          // 过滤回环/IPv6/mDNS/TCP host: 设备端候选上限 10, 无用候选会挤掉 relay
           pub(devTopic(), { type: 'candidate', candidate: ev.candidate.candidate });
         }
       };
-      pc.onconnectionstatechange = () => {
-        setStatus('连接状态: ' + pc.connectionState, pc.connectionState === 'connected' ? 'ok' : '');
-        if (pc.connectionState === 'connected') {
+      myPc.onconnectionstatechange = () => {
+        if (pc !== myPc) return;
+        setStatus('连接状态: ' + myPc.connectionState, myPc.connectionState === 'connected' ? 'ok' : '');
+        if (myPc.connectionState === 'connected') {
           pcRetryCount = 0;
           offerReceived = true;
-        } else if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
+          ffConnTs = performance.now();
+          window.__ff.connected = ffConnTs;
+          window.__ff.connectMs = ffClickTs ? Math.round(ffConnTs - ffClickTs) : null;
+          console.log('[FF] connected', JSON.stringify(window.__ff));
+        } else if (myPc.connectionState === 'failed' || myPc.connectionState === 'disconnected') {
           // 连接失败: 清理后重新 join (设备端已支持已连接时先断开旧连接再重建)
           if (pcRetryCount++ < 6) {
             setStatus('连接失败, 3 秒后自动重连...', 'err');
             if (reconnectTimer) clearTimeout(reconnectTimer);
             reconnectTimer = setTimeout(() => {
               reconnectTimer = null;
-              if (pc) { try { pc.close(); } catch (e) {} pc = null; }
+              try { myPc.close(); } catch (e) {}
+              if (pc === myPc) pc = null;
               video.style.display = 'none';
               video.srcObject = null;
               offerReceived = false;
-              pub(devTopic(), { type: 'join' });
+              /* 不能只发一次 join: 设备重启窗口内 join 会丢 -> 走带重试+半开检测的路径 */
+              startJoinRetry();
             }, 3000);
           }
         }
@@ -372,6 +559,7 @@
       if (type === 'offer') {
         // 收到 offer 即停止 join 超时重发
         offerReceived = true;
+        hardResetCount = 0;   // 本轮成功, 下次异常可以重新计数强制重建
         if (joinTimer) { clearInterval(joinTimer); joinTimer = null; }
         // 设备每 5 秒会重发同一个 offer, 忽略已处理/协商中的重复 offer
         if (pc && (pc.signalingState !== 'stable' || pc.remoteDescription)) {
@@ -407,30 +595,27 @@
     }
 
     async function connect() {
-      // 防重: 页面加载自动连接后, 手动再点"连接"不重复建连
-      if (mqttClient && mqttClient.connected) {
+      /* 防重 (对齐 p4cam OPTIMIZATION.md §4.23): 只要求信令连着是不够的 ——
+       * 长时间空闲/后台节流后 WS 可能已「半开」(mqttClient.connected 仍为 true),
+       * 用户点「连接」会在这里被吞掉, 表现为"点了没反应"。
+       * 所以必须 pc 也已 connected 才算已就绪。 */
+      if (mqttClient && mqttClient.connected && pc && pc.connectionState === 'connected') {
         setStatus('已连接 (可点断开后重连)', 'ok');
         return;
       }
-      // ⚠️ 双向对讲: 点播放 = 用户手势, 先申请麦克风权限并建立本地音频流,
-      // 确保后续 createAnswer 时音频轨道已加入 (SDP 才能 sendrecv, 否则 recvonly
-      // 浏览器不发音频 -> 对讲不通). 失败则仅视频 (对讲按钮提示不可用).
-      if (!window._audioStream && navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
-        try {
-          const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-          window._audioStream = stream;
-          stream.getAudioTracks().forEach(t => t.enabled = false);   // 默认静音 (PTT)
-          console.log('[AUDIO] mic ready');
-        } catch (e) {
-          console.log('[AUDIO] mic unavailable:', e.message);
-          setStatus('麦克风不可用 (仅视频, 对讲关闭)', 'err');
-        }
-      }
+      /* 语音对讲已禁用 (设备 P4_VOICE_TALK_ENABLE=0, SDP 无音频 m-line)。
+       * 不在建连时申请麦克风: 避免权限弹窗/设备枚举拖慢首帧 (实测 0.2~0.5s)。
+       * PTT 按下时再按需申请 (仅本地提示, 不会进入 SDP)。 */
       // 存在旧客户端但未连接 (断线重连中): 先清理再新建, 避免双连接/泄漏
       if (mqttClient) { try { mqttClient.end(true); } catch (e) {} mqttClient = null; }
+      if (tempTimer) { clearInterval(tempTimer); tempTimer = null; }
+      tempAwaiting = 0;
       const room = normalizeRoom(roomEl.value);
       if (!room) { setStatus('请输入房间号', 'err'); return; }
       console.log('[APP] normalized room =', room);
+      ffClickTs = performance.now();
+      ffConnTs = 0;
+      window.__ff = { click: ffClickTs };
       currentRoom = room;
       pendingCandidates = [];
       remoteDescriptionReady = false;
@@ -443,6 +628,9 @@
       console.log('[MQTT] connecting to', ws, 'room =', room);
       mqttClient = mqtt.connect(ws, {
         clientId: 'web_' + Math.random().toString(16).slice(2, 10),
+        // IoT 账号/密码 = 设备 fullNo (EMQX 账号体系与设备端一致)
+        username: room || IOT_USER,
+        password: room || IOT_PASS,
         // broker (EMQX) 强制要求 WebSocket 子协议 mqtt, 否则握手 400 拒绝
         protocols: ['mqtt'],
         reconnectPeriod: 3000,
@@ -460,23 +648,35 @@
 
       mqttClient.on('connect', () => {
         console.log('[MQTT] connected OK');
+        /* MQTT 重连后旧 pc 可能已 closed/failed: 必须清掉。
+         * 否则新 offer 会被 handleSignal 的 "pc.remoteDescription 已存在" 判断
+         * 忽略 -> 页面永远停在 "MQTT 已连接，请求设备 offer..." / 黑屏。 */
+        if (pc && (pc.connectionState === 'closed' ||
+                   pc.connectionState === 'failed' ||
+                   pc.connectionState === 'disconnected')) {
+          try { pc.close(); } catch (e) {}
+          pc = null;
+          remoteDescriptionReady = false;
+          pendingCandidates = [];
+          resetVideo();   // 重建 video 元素, 清掉已结束的旧 track
+        }
         const subTopic = 'device/' + room + '/event';
         mqttClient.subscribe(subTopic, { qos: 1 }, (err) => {
           if (err) return;
-          offerReceived = false;
-          joinRetries = 0;
-          const sendJoinAfterSubscribe = () => pub(devTopic(), { type: 'join' });
-          sendJoinAfterSubscribe();
-          if (joinTimer) clearInterval(joinTimer);
-          joinTimer = setInterval(() => {
-            if (offerReceived) { clearInterval(joinTimer); joinTimer = null; return; }
-            if (joinRetries++ >= 5) { clearInterval(joinTimer); joinTimer = null; return; }
-            sendJoinAfterSubscribe();
-          }, 8000);
+          /* 对齐 p4cam §4.23: join 每 1.5s 重发, 6s 无 offer 视为信令半开 -> 重建。
+           * 旧实现是 8s x 5 次(40s): 首个 join 一旦丢失, 用户就要干等 8s 以上。 */
+          startJoinRetry();
           console.log('[MQTT] subscribe', subTopic, err ? '[FAIL] ' + err : '[OK]');
           if (err) setStatus('订阅失败: ' + err, 'err');
         });
         setStatus('MQTT 已连接，请求设备 offer...', 'ok');
+        // 芯片温度: 订阅 DEBUG/{id} 收回包, 立即查一次 + 每 10s 刷新
+        mqttClient.subscribe(debugTopic(), { qos: 1 }, (e) => {
+          console.log('[MQTT] subscribe', debugTopic(), e ? '[FAIL] ' + e : '[OK]');
+        });
+        if (tempTimer) clearInterval(tempTimer);
+        requestTemp();
+        tempTimer = setInterval(requestTemp, 10000);
         btnStop.disabled = false;
         // 浏览器主动请求加入: 设备收到 join 后生成并发送 offer
         // 设备未就绪(重启中)时 join 会丢失 -> 8 秒未收到 offer 则重发 (最多 5 次)
@@ -492,12 +692,18 @@
             setStatus('设备未响应, 请确认设备已开机并连接网络', 'err');
             return;
           }
-          pub(devTopic(), { type: 'join' });
+          pub(devTopic(), joinPayload());
         }, 8000);
       });
 
       mqttClient.on('message', (topic, payload) => {
         console.log('[MQTT] recv <-', topic, payload.toString());
+        // DEBUG/{id} 是设备对调试查询的回包, 不走 WebRTC 信令解析
+        if (topic.indexOf('DEBUG/') === 0) {
+          try { handleDebug(JSON.parse(payload.toString())); }
+          catch (e) { console.error('bad debug msg', e); }
+          return;
+        }
         try { handleSignal(JSON.parse(payload.toString())); }
         catch (e) { console.error('bad signal', e); }
       });
@@ -520,8 +726,12 @@
       const doCleanup = function () {
         if (pc) { try { pc.close(); } catch (e) {} pc = null; }
         if (joinTimer) { clearInterval(joinTimer); joinTimer = null; }
+        if (tempTimer) { clearInterval(tempTimer); tempTimer = null; }
+        tempAwaiting = 0;
+        $('tempVal').textContent = '--'; $('tempVal').className = 'temp-val';
         if (mqttClient) { try { mqttClient.end(true); } catch (e) {} mqttClient = null; }
         resetVideo();   // 重建元素, 彻底重置解码会话
+        ffClickTs = 0; ffConnTs = 0; window.__ff = {};
         btnConnect.disabled = false;
         btnStop.disabled = true;
         setStatus('已断开');
@@ -540,8 +750,94 @@
       doCleanup();
     }
 
-    btnConnect.onclick = connect;
+    btnConnect.onclick = () => { hardResetCount = 0; connect(); };
     btnStop.onclick = disconnect;
+
+    /* 请求设备发 offer, 未收到时每 1.5s 重发; 6s 无 offer 视为信令半开 -> 重建整条链路。
+     * 对齐 p4cam OPTIMIZATION.md §4.23（实测首帧 981~1122ms 的那一套）:
+     *   - 重发间隔 8s -> 1.5s: 设备收到 join 约 150ms 就回 offer, 1.5s 足够一次往返;
+     *   - 6s(4 次) 仍无 offer: broker 可能已把 WS 踢了而客户端 connected 仍为 true
+     *     (长空闲/浏览器后台节流), join 全进黑洞 -> 强制重建, 而不是干等到 30s 以上。 */
+    function startJoinRetry() {
+      if (!mqttClient || !mqttClient.connected) {
+        hardResetSignaling('信令未连接');
+        return;
+      }
+      offerReceived = false;
+      joinRetries = 0;
+      pub(devTopic(), joinPayload());
+      if (joinTimer) clearInterval(joinTimer);
+      joinTimer = setInterval(() => {
+        if (offerReceived || !mqttClient || !mqttClient.connected) {
+          clearInterval(joinTimer); joinTimer = null; return;
+        }
+        if (joinRetries === 3) {
+          /* 6s 无 offer: broker 可能已把 WS 踢了而客户端 connected 仍为 true。
+           * 最多重建 HARD_RESET_MAX 次 (覆盖设备重启 ~30s 的窗口), 之后给明确
+           * 提示并停表, 不再无休止重发。 */
+          if (hardResetCount < HARD_RESET_MAX) {
+            hardResetSignaling('6s 未收到 offer, 信令疑似半开 (' + (hardResetCount + 1) + '/' + HARD_RESET_MAX + ')');
+          } else {
+            clearInterval(joinTimer); joinTimer = null;
+            setStatus('设备无响应 (已重试 ' + HARD_RESET_MAX + ' 轮), 请确认设备在线后点「断开」再「连接」', 'err');
+          }
+          return;
+        }
+        if (joinRetries++ >= 20) {
+          clearInterval(joinTimer); joinTimer = null;
+          setStatus('设备无响应 (join 超时), 请确认设备在线后点「断开」再「连接」', 'err');
+          return;
+        }
+        pub(devTopic(), joinPayload());
+      }, 1500);
+    }
+
+    /* 强制重建整条链路: 关 pc + 丢 MQTT + 重新 connect()。用计数上限
+     * HARD_RESET_MAX 防无限循环 (收到 offer 或用户点「连接」后清零)。 */
+    function hardResetSignaling(reason) {
+      hardResetCount++;
+      console.warn('[APP] hardResetSignaling:', reason);
+      setStatus(reason + ', 重建信令连接...');
+      if (joinTimer) { clearInterval(joinTimer); joinTimer = null; }
+      if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+      if (pc) { try { pc.close(); } catch (e) {} pc = null; }
+      resetVideo();
+      remoteDescriptionReady = false;
+      pendingCandidates = [];
+      offerReceived = false;
+      joinRetries = 0;
+      if (mqttClient) { try { mqttClient.end(true); } catch (e) {} mqttClient = null; }
+      connect();
+    }
+
+    /* 切换传输模式/轻量重连: 复用现有 MQTT 连接, 只重建 pc + 重发 join。
+     * 旧实现 end(true)+connect() 要重新 WebSocket 握手/订阅, 实测白加 0.5~0.7s。 */
+    function rejoin() {
+      if (!mqttClient || !mqttClient.connected) {
+        connect();
+        return;
+      }
+      if (pc) { try { pc.close(); } catch (e) {} pc = null; }
+      if (joinTimer) { clearInterval(joinTimer); joinTimer = null; }
+      resetVideo();
+      pendingCandidates = [];
+      remoteDescriptionReady = false;
+      offerReceived = false;
+      joinRetries = 0;
+      pcRetryCount = 0;
+      if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+      ffClickTs = performance.now();
+      ffConnTs = 0;
+      window.__ff = { click: ffClickTs };
+      setStatus('切换传输模式, 重新请求设备 offer...', 'ok');
+      // bye(QoS1) 后固定 150ms 再发 join, 让设备先拆旧 peer。
+      // ⚠️ 不能只依赖 bye 的 PUBACK 回调: 实测 MQTT 重连窗口内回调可能不触发 ->
+      // join 永远不发, 页面卡“重新请求设备 offer”。同一 client 的 QoS1 消息保序。
+      try {
+        mqttClient.publish(devTopic(), JSON.stringify({ type: 'bye' }), { qos: 1 });
+      } catch (e) {}
+      setTimeout(startJoinRetry, 150);
+    }
 
     // 单选: 切换传输模式 (relay/P2P) -> 断开重连 (iceTransportPolicy 需新建 pc 才生效)
     document.querySelectorAll('input[name="transport"]').forEach(r => {
@@ -549,26 +845,8 @@
         if (!r.checked) return;
         const mode = r.value;
         setStatus('切换传输模式为 ' + (mode === 'p2p' ? 'P2P 直连' : '中继 (TURN relay)') + ', 自动重连...');
-        // 断开旧连接 (发 bye 通知设备), 然后按新模式重连
-        const doReconnect = () => {
-          const doConnectNew = () => {
-            if (pc) { try { pc.close(); } catch (e) {} pc = null; }
-            if (joinTimer) { clearInterval(joinTimer); joinTimer = null; }
-            resetVideo();   // 重建元素, 彻底重置解码会话 (防硬解器累积)
-            // 重新 connect (新 MQTT + 新 pc + 按新模式 setupPeer)
-            if (mqttClient) { try { mqttClient.end(true); } catch (e) {} mqttClient = null; }
-            connect();
-          };
-          // 先发 bye (QoS1), 等 PUBACK 确认后再重建, 避免 end(true) 丢弃 bye
-          if (mqttClient && mqttClient.connected) {
-            try {
-              mqttClient.publish(devTopic(), JSON.stringify({ type: 'bye' }), { qos: 1 }, doConnectNew);
-              return;
-            } catch (e) {}
-          }
-          doConnectNew();
-        };
-        setTimeout(doReconnect, 300);
+        // 复用 MQTT, 只重建 pc (iceTransportPolicy 需新建 pc 才生效)
+        rejoin();
       });
     });
 
@@ -587,6 +865,22 @@
 
     // 诊断: 浏览器 WebRTC 丢包/延迟统计 (调试动态绿屏用)
     // 返回完整对比数据 (测试接口): 连接路径/解码率/PLI/NACK/码率/jitter 等
+    function isPrivateAddr(a) {
+      if (!a) return false;
+      // IPv6 ULA (fc00::/7) 或 link-local (fe80::/10)
+      if (/^(fc|fd|fe80:)/i.test(a)) return true;
+      const m = a.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
+      if (!m) return false;
+      const o1 = +m[1], o2 = +m[2];
+      return o1 === 10 ||
+             (o1 === 192 && o2 === 168) ||
+             (o1 === 172 && o2 >= 16 && o2 <= 31) ||
+             (o1 === 169 && o2 === 254) ||
+             (o1 === 100 && o2 >= 64 && o2 <= 127);
+    }
+    function isMdnsAddr(a) {
+      return !!a && /\.local$/i.test(a);
+    }
     window.__getStats = async () => {
       if (!pc) return JSON.stringify({ error: 'no pc', status: statusEl.textContent });
       const stats = await pc.getStats();
@@ -596,9 +890,11 @@
         transportMode: pc._transportMode || (document.querySelector('input[name="transport"]:checked')?.value || 'p2p')
       };
       const candMap = {};
+      const addrMap = {};
       stats.forEach(s => {
         if (s.type === 'local-candidate' || s.type === 'remote-candidate') {
           candMap[s.id] = (s.candidateType || '?') + ' ' + (s.address || '') + ':' + (s.port || '');
+          addrMap[s.id] = s.address || '';
         }
       });
       stats.forEach(s => {
@@ -619,6 +915,13 @@
           out.availBitrate = s.availableOutgoingBitrate || 0;
           out.pairLocalType = candMap[s.localCandidateId] || '?';
           out.pairRemoteType = candMap[s.remoteCandidateId] || '?';
+          // 局域网直连判定: 非 relay 且任一端为私网 IPv4 / mDNS .local / IPv6 本地地址
+          const lt = (candMap[s.localCandidateId] || '').toLowerCase();
+          const rt = (candMap[s.remoteCandidateId] || '').toLowerCase();
+          const la = addrMap[s.localCandidateId] || '';
+          const ra = addrMap[s.remoteCandidateId] || '';
+          out.isLan = !lt.includes('relay') && !rt.includes('relay') &&
+                      (isPrivateAddr(la) || isPrivateAddr(ra) || isMdnsAddr(la) || isMdnsAddr(ra));
         }
       });
       return JSON.stringify(out);
@@ -634,6 +937,7 @@
         time: new Date().toISOString(),
         transportMode: j.transportMode,
         path: j.path || '?',
+        isLan: !!j.isLan,
         pcState: j.pcState,
         status: j.status,
         fpsReported: v.fps ?? '-',

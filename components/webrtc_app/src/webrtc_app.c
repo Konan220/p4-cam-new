@@ -8,17 +8,20 @@
  *
  * 信令: mqtt_signal (官方 esp_peer_signaling_impl_t 接口的 MQTT 实现)
  * 视频: /dev/video0 (raw) -> /dev/video11 (H.264 M2M) -> esp_peer 发送
- * 音频: ES8311 (16k mono) -> esp_capture OPUS 编码 -> esp_peer 发送;
- *       远端 OPUS -> av_render 解码 -> I2S -> ES8311 -> NS4150B -> 喇叭 (双向 SEND_RECV)
+ * 音频: 2026-10-16 起产品决策禁用语音对讲 (宏 P4_VOICE_TALK_ENABLE=0, 见 audio_board.h)
+ *       → 纯视频会话, SDP 无音频轨道; 宏=1 恢复原双向链路 (mic -> OPUS -> 浏览器;
+ *       远端 OPUS -> av_render 解码 -> I2S -> ES8311 -> NS4150B -> 喇叭)
  */
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <stdint.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_log.h"
 #include "esp_heap_caps.h"
 #include "esp_system.h"
+#include "esp_timer.h"
 #include "esp_webrtc.h"
 #include "esp_peer.h"
 #include "esp_peer_default.h"
@@ -27,8 +30,13 @@
 #include "media_lib_adapter.h"
 #include "media_sys.h"
 #include "mqtt_signal.h"
+#include "nvskv.h"
 #include "webrtc_app.h"
+#if CONFIG_RTC_PEER_USE
+#include "rtc_link.h"
+#endif
 #include "audio_board.h"
+#include "night_mode.h"
 /* v4l2_m2m.h 在 esp_webrtc 组件私有目录, 这里直接 extern 声明 */
 extern void v4l2_m2m_fast_start(bool on);   /* 快速出图: 连接后每帧小 IDR, 首帧发出后恢复 */
 
@@ -38,37 +46,123 @@ extern void v4l2_m2m_fast_start(bool on);   /* 快速出图: 连接后每帧小 
  * 无法提前消耗 agent 收尾; 且与 ICE 协商并行发送干扰协商 (ICE 连接时间 3s -> 11s).
  * 首帧延迟本质 = 浏览器 ICE 完成时间 (esp_peer 库行为, 无法绕过). */
 
-/* ICE 服务器 (coturn) */
-#define ICE_STUN_URL  "stun:1.15.105.86:3478"
-#define ICE_TURN_URL  "turn:1.15.105.86:3478"
+/* ==================== ICE (TURN) 环境切换（2026-11-27）====================
+ * 凭据优先级: NVS(配网时随 WiFi 下发, 生产为设备号 fullNo) > 编译默认 admin/123456 */
+#define TURN_DEF_PORT 3478
+/* 生产环境（2026-11-27 切回） */
+#define TURN_DEF_HOST "118.195.165.43"
+/* 测试环境（切换时注释上一行、放开本行） */
+// #define TURN_DEF_HOST "1.15.105.86"
+/* 专用 STUN (与 TURN 解耦): 小米 STUN 在 CMCC 网络实测 39ms 响应,
+ * 避免把 TURN 服务器同时当 STUN 用 (其 binding 响应常晚于 100ms -> 5 次重试)。 */
+#define STUN_DEF_HOST "111.206.174.3"
+#define STUN_DEF_PORT 3478
 #define ICE_TURN_USER "admin"
 #define ICE_TURN_PSW  "123456"
 
+/* 运行时 ICE 配置 (静态 buffer, 指针被 s_ice 长期引用; webrtc_app_start 时装载)
+ * 尺寸≥75: host(最多63) + 前缀(5) + ':' + port(最多5) + NUL, 防 format-truncation 告警 */
+static char s_stun_url[80] = "stun:" STUN_DEF_HOST ":3478";
+static char s_turn_url[80] = "turn:" TURN_DEF_HOST ":3478";
+static char s_turn_user[48] = ICE_TURN_USER;
+static char s_turn_psw[48]  = ICE_TURN_PSW;
+
+/* TURN 服务器 IPv4 四段（由 load_turn_cfg 从 s_turn_url 解析，用于"是否走中继"判定）
+ * ⚠️ 2026-10-26 修复：这里原先写死为**测试服** 1.15.105.86，TURN 切回生产
+ *    118.195.165.43 后 relay 判定永远为 false → 中继连接仍按 WAN 2.5M 推流
+ *    → 中继出口拥塞（enobufs/丢包/MQTT 心跳超时 → 灰屏）。
+ *    现改为跟随 s_turn_url 自动解析，TURN 迁移/NVS 覆盖都不会再走偏。 */
+static uint8_t s_turn_ip[4] = { 118, 195, 165, 43 };   /* 生产环境（与 TURN_DEF_HOST 一致） */
+/* 测试环境（切换时注释上一行、放开本行） */
+// static uint8_t s_turn_ip[4] = { 1, 15, 105, 86 };
+
 static esp_webrtc_handle_t s_webrtc = NULL;
 static bool s_connected = false;
-static char s_room[64] = "default";
+static int64_t s_last_conn_us = 0;   /* 最近一次 CONNECTED 时刻 (决定 join 重建等待) */
 static int  s_video_w = 1920, s_video_h = 1080, s_video_fps = 15;
     /* ⚠️ RTP 时钟铁律: vf 必须小于实际投递率 (esp_peer 预编译库 RTP 时钟驱动 bug).
      * 720p: vf15/实际30 完美; 1080p: 投递已硬限 25fps (media_send_task 40ms 节拍),
      * vf15/实际25 (6000/4000=1.5) 留余量. */
-static bool s_ever_connected = false;   /* 是否曾建立过连接 (用于区分首次/重连) */
 static bool s_reconnecting = false;     /* 重建进行中标志 (防浏览器多次 join 触发并发重建) */
 static bool s_pending_join = false;     /* 重建期间收到的新 join: 排队等当前重建完成后处理
                                          * (不丢请求: 第二个浏览器/刷新页面也能连上) */
+static volatile int  s_offer_retry = 0;      /* offer 缺 relay 重协商计数 (2026-10-09 S3 引入, 本次对齐) */
+static volatile bool s_offer_reneg = false;  /* 重协商重建进行中标志 */
 static SemaphoreHandle_t s_peer_mutex = NULL; /* bye(断开)/reconnect(重建) 串行化, 防 esp_peer 并发崩溃 */
 
 /* ==================== ICE / peer 配置 ==================== */
 static esp_peer_ice_server_cfg_t s_ice[2] = {
-    { .stun_url = (char *)ICE_STUN_URL, .user = NULL, .psw = NULL },
-    { .stun_url = (char *)ICE_TURN_URL, .user = (char *)ICE_TURN_USER, .psw = (char *)ICE_TURN_PSW },
+    { .stun_url = s_stun_url, .user = NULL, .psw = NULL },
+    { .stun_url = s_turn_url, .user = s_turn_user, .psw = s_turn_psw },
 };
+
+/* 从 NVS 装载配网下发的 TURN 配置 (无值保持编译默认)。
+ * ⚠️ NVS 读可能走 flash 禁用 cache 路径 —— 只在 webrtc_app_start (main 上下文,
+ *    内部 RAM 线程) 调用, 不在 PSRAM 栈任务里直接调用 */
+static void load_turn_cfg(void)
+{
+    char host[64] = TURN_DEF_HOST;
+    int  port     = TURN_DEF_PORT;
+    char stun_host[64] = STUN_DEF_HOST;
+    int  stun_port = STUN_DEF_PORT;
+    char user[48] = ICE_TURN_USER;
+    char psw[48]  = ICE_TURN_PSW;
+
+    const char *v;
+    v = nvsGet("turn_host");
+    if (v && v[0]) snprintf(host, sizeof(host), "%s", v);
+    v = nvsGet("turn_port");
+    if (v && v[0]) {
+        int p = atoi(v);
+        if (p > 0 && p <= 65535) port = p;
+    }
+    v = nvsGet("stun_host");
+    if (v && v[0]) snprintf(stun_host, sizeof(stun_host), "%s", v);
+    v = nvsGet("stun_port");
+    if (v && v[0]) {
+        int p = atoi(v);
+        if (p > 0 && p <= 65535) stun_port = p;
+    }
+    v = nvsGet("turn_user");
+    if (v && v[0]) snprintf(user, sizeof(user), "%s", v);
+    v = nvsGet("turn_psw");
+    if (v && v[0]) snprintf(psw, sizeof(psw), "%s", v);
+
+    snprintf(s_stun_url, sizeof(s_stun_url), "stun:%s:%d", stun_host, stun_port);
+    snprintf(s_turn_url, sizeof(s_turn_url), "turn:%s:%d", host, port);
+    snprintf(s_turn_user, sizeof(s_turn_user), "%s", user);
+    snprintf(s_turn_psw, sizeof(s_turn_psw), "%s", psw);
+    /* 同步解析 TURN 主机为 IPv4 四段（仅支持 IP 字面量；域名则保留上一次/默认值） */
+    {
+        const char *p = strchr(s_turn_url, ':');   /* 跳过 "turn:" */
+        unsigned a = 0, b = 0, c = 0, d = 0;
+        if (p && sscanf(p + 1, "%u.%u.%u.%u", &a, &b, &c, &d) == 4 &&
+                a < 256 && b < 256 && c < 256 && d < 256) {
+            s_turn_ip[0] = (uint8_t)a;
+            s_turn_ip[1] = (uint8_t)b;
+            s_turn_ip[2] = (uint8_t)c;
+            s_turn_ip[3] = (uint8_t)d;
+        }
+    }
+    ESP_LOGI(TAG, "ICE: %s, %s user=%s (%s)", s_stun_url, s_turn_url, s_turn_user,
+             nvsExists("turn_user") ? "NVS" : "编译默认");
+}
 
 /* esp_peer 默认配置 (官方 demo 对齐: 延长 ICE 超时, 加大 RTP 发送池) */
 static esp_peer_default_cfg_t s_peer_default_cfg = {
-    /* recv_timeout 8000: 连接首帧被 agent 收尾期阻塞 (实测 2.8~8s, 网络差更长)
-     * 期间无媒体互动, 超时太短会误判断开 -> 页面重连循环 -> 不出图 */
-    .agent_recv_timeout = 8000,
-    .alive_binding_retries = 20,
+    /* agent_recv_timeout: 2026-10-26 首帧延迟修复 (8000 -> 100)
+     * esp_peer_send_msg(answer) 在 agent 收尾期会被同步阻塞 ≈ 本值:
+     * 8000 -> 实测点连接后 2.8~8s 才回 answer; 100 -> ~70ms。
+     * 原项目 docs/docs.md §12.2 已逐档实测 8000→2000→500→100:
+     *   中继"点连接→出图" 13s -> 4~5s (剩余为 relay 提名 ~2.3s + DTLS ~1.1s, 库行为)。
+     * 100 是库默认; 之前把 TURN 服务器同时当 STUN, 其 binding 响应常 >100ms ->
+     * 5 次重试, allocate 前白等 ~560ms。现改用专用 STUN (STUN_DEF_HOST, 实测 39ms),
+     * 100ms 内响应即可直接 allocate; 现场 STUN 慢时可用 NVS stun_host 覆盖。 */
+    .agent_recv_timeout = 100,
+    .alive_binding_retries = 10,   /* 原 20 (≈120s)；10≈60s，僵尸 peer 更快拆除 */
+    /* ⚠️ 2026-10-27 实测: false(full ICE) 反而让中继 13~15s (双方都发检查 + 提名慢);
+     * true(ICE lite) 中继 4~5s。P4 是 offerer/Controlling 时 esp_peer 的 lite 实现
+     * 仍按受控方逻辑工作，是当前最优档，不要改成 false。 */
     .ice_use_lite_mode = true,
     .rtp_cfg = {
         .audio_recv_jitter = { .cache_size = 8 * 1024 },
@@ -81,52 +175,64 @@ static esp_peer_default_cfg_t s_peer_default_cfg = {
          * send_queue_num 2048 ≈ 3MB/1500B, 与 pool 匹配. */
         .send_pool_size = 3 * 1024 * 1024,
         .send_queue_num = 2048,
-        /* max_resend = 3: 重传 3 次足够 (WebRTC 标准窗口), 过多重传挤占发送带宽
-         * 和 send_pool (重传风暴 -> snd 增大 -> 帧率降). 剩余丢包靠下帧 + IDR 恢复. */
-        .max_resend_count = 3,
+        /* max_resend = 1 (2026-10-20 修复文档): 浏览器 NACK 风暴时限制重传放大,
+         * 过多重传会挤占发送带宽和 send_pool (重传 -> snd 增大 -> 帧率降)。
+         * 剩余丢包靠下一帧 + 丢帧强制 IDR 恢复。 */
+        .max_resend_count = 1,
     },
 };
 
-/* media_lib 线程调度 (pc_task 大栈, 防溢出; 不固定核, 由 SMP 自动负载均衡) */
+/* media_lib 线程调度 + 绑核 (2026-10-20 修复文档):
+ * CPU0 = 网络核: pc_task / pc_send / MQTT；CPU1 = 媒体核: 摄像头/ISP、m2m_feed、Adec/ARender。
+ * media_lib_sal 默认 core_id=0，不显式指定会把解码/渲染也挤到 CPU0。
+ * ⚠️ 若实机 4Mbps 下 fps 下降，可把 pc_send 改回 tskNO_AFFINITY (0x7FFFFFFF)。 */
 static void webrtc_thread_scheduler(const char *thread_name, media_lib_thread_cfg_t *thread_cfg)
 {
     if (thread_cfg == NULL) return;
     if (thread_name && strcmp(thread_name, "pc_task") == 0) {
         thread_cfg->stack_size = 32 * 1024;
+        thread_cfg->core_id = 0;   /* 信令/ICE 主循环 -> CPU0 */
     } else if (thread_name && strcmp(thread_name, "pc_send") == 0) {
         thread_cfg->stack_size = 8 * 1024;
+        thread_cfg->core_id = 0;   /* 发送/SRTP -> CPU0 */
     } else if (thread_name && (strcmp(thread_name, "Adec") == 0 || strcmp(thread_name, "ARender") == 0)) {
         /* OPUS 解码 (av_render "Adec" 线程) 48k SILK 栈需求大:
          * 默认 4KB 栈实测 silk_decode_core Stack protection fault 崩溃 */
         thread_cfg->stack_size = 16 * 1024;
+        thread_cfg->core_id = 1;   /* 音频解码/渲染 -> CPU1 (媒体核) */
     }
 }
 
-/* 视频码率 (bps): 3M — 1080p 高质量且公网重传少 (5M 在公网 srflx 丢包重传风暴 NACK 1000+ -> fps 19)
- * 1080p H.264 @3Mbps 画质仍高保真, 每帧 RTP 包数少 -> 丢包率低 -> fps 接近 25.
- * ⚠️ 曾调低到 2M 导致动态场景帧超预算 (2M/25fps=80KB/帧) -> 编码慢/降帧 -> 卡顿 +
- * 画质差马赛克; 3M 是验证过的公网稳定值 (用户无马赛克状态). */
-#define VIDEO_BITRATE  (2 * 1024 * 1024)   /* 2M: 1080p24 目标码率 (配合 QP30-40 + GOP15) */
-/* 4G 经 TURN 中转码率: VPS 出口带宽有限, 2M 会拥塞/重传风暴 -> 卡顿+白屏.
- * 1M 在 4G 弱网下仍可流畅播放, 代价是清晰度略降 (动态场景可接受). */
-#define RELAY_BITRATE  (1 * 1024 * 1024)   /* 1M: TURN relay 连接 (4G) */
+/* 码率分档 (2026-10-26 用户要求：**1080p 码率上限 2M**)
+ *   原为 LAN 4M / 公网 P2P 2.5M / relay 1.75M；实测 2.4G 上行撑不住 4M（enobufs 堆积、
+ *   丢包、MQTT 心跳超时），统一压到 2M 以内。
+ *   LAN 直连 / 公网 P2P -> 2M（上限）；TURN relay (VPS 出口更紧) -> 1.75M。
+ *   再弱的链路由 ABR 自动降档兜底（直连路径：下限 = ceiling×3/4（≥1M 时）且 ≥600k）。
+ *   分辨率保持 1920x1080（s_video_w/h），只限码率，不动分辨率。 */
+#define LAN_BITRATE    (2 * 1024 * 1024)      /* 2M: 局域网直连（上限） */
+#define VIDEO_BITRATE  (2 * 1024 * 1024)      /* 2M: 公网 P2P */
+#define RELAY_BITRATE  (1792 * 1024)          /* 1.75M: TURN relay 连接 (4G) */
 
 static int webrtc_event_handler(esp_webrtc_event_t *event, void *ctx)
 {
     switch (event->type) {
     case ESP_WEBRTC_EVENT_CONNECTED:
+        s_last_conn_us = esp_timer_get_time();
         s_connected = true;
-        s_ever_connected = true;
         ESP_LOGI(TAG, "[EVT] WebRTC connected");
-        /* 首帧加速由 media_send_task 的 fast_start 处理 (start_stream 时已同步开启
-         * 每帧小 IDR, 首帧发出后恢复), 不再单独 force_keyframe 以免 60ms 恢复窗口
-         * 打断 fast_start 的 I_PERIOD=1。 */
-        /* B 方案: 连接后设置视频码率 (esp_webrtc_set_video_bitrate 直写 V4L2 M2M 编码器)
+        /* 首帧加速 (2026-10-26 / 2026-11-10):
+         *   - M2M 路径 (/dev/video11): esp_video 2.3.0 的运行时 set_ctrl 只存值不重配
+         *     编码器 -> fast_start/force_keyframe 曾是空操作; 现在由 h264_direct 接管,
+         *     新会话首帧由"强制 IDR"保证 (不再依赖 GOP 大小)。
+         *   - 直连路径 (CONFIG_ESP_WEBRTC_VIDEO_ENC_DIRECT): 关键帧与码率都可在线生效。 */
+        /* B 方案: 连接后设置视频码率 (重启会话时应用到新建编码器)
          * 4G 优化: 按配对地址识别连接类型选码率
-         *   - relay: 配对地址 = TURN 服务器(1.15.105.86) → App 在 4G, 媒体经 TURN 中转,
-         *     VPS 带宽有限, 2M 会拥塞/重传风暴 → 降到 RELAY_BITRATE(1M) 保流畅
-         *   - LAN(私网): 直连 → 保持 2M 高清
-         *   - 公网 srflx P2P: 保持 2M (注释实测公网稳定) */
+         *   - relay: 配对地址 = TURN 服务器（当前 118.195.165.43，自动跟随 s_turn_url）
+         *     → App 在 4G，媒体经 TURN 中转，VPS 带宽有限 → 降到 RELAY_BITRATE 保流畅
+         *   - LAN(私网): 直连 → LAN_BITRATE（画质优先）
+         *   - 公网 srflx P2P: 保持 VIDEO_BITRATE
+         * ⚠️ relay 判定 IP 由 s_turn_ip 提供（load_turn_cfg 从 s_turn_url 解析），
+         *    不要再写死 IP —— 曾因写死测试服地址导致中继永远判不出。 */
         if (s_webrtc) {
             int target = VIDEO_BITRATE;
             esp_peer_handle_t ph = NULL;
@@ -134,23 +240,34 @@ static int webrtc_event_handler(esp_webrtc_event_t *event, void *ctx)
                 esp_peer_addr_t paired;
                 if (esp_peer_get_paired_addr(ph, &paired) == ESP_PEER_ERR_NONE
                         && paired.family == AF_INET) {
-                    bool is_turn = paired.ipv4[0] == 1 && paired.ipv4[1] == 15 &&
-                                   paired.ipv4[2] == 105 && paired.ipv4[3] == 86;
+                    bool is_turn = paired.ipv4[0] == s_turn_ip[0] &&
+                                   paired.ipv4[1] == s_turn_ip[1] &&
+                                   paired.ipv4[2] == s_turn_ip[2] &&
+                                   paired.ipv4[3] == s_turn_ip[3];
                     bool is_lan  = (paired.ipv4[0] == 10) ||
                                    (paired.ipv4[0] == 192 && paired.ipv4[1] == 168) ||
                                    (paired.ipv4[0] == 172 && paired.ipv4[1] >= 16 && paired.ipv4[1] <= 31) ||
                                    (paired.ipv4[0] == 100 && paired.ipv4[1] >= 64 && paired.ipv4[1] <= 127);
                     if (is_turn) target = RELAY_BITRATE;
-                    ESP_LOGI(TAG, "conn paired=%d.%d.%d.%d %s bitrate=%d",
+                    else if (is_lan) target = LAN_BITRATE;
+                    ESP_LOGI(TAG, "conn paired=%d.%d.%d.%d path=%s link_target=%d",
                              paired.ipv4[0], paired.ipv4[1], paired.ipv4[2], paired.ipv4[3],
                              is_turn ? "RELAY(TURN)" : (is_lan ? "LAN" : "WAN"), target);
                 }
             }
-            int br = esp_webrtc_set_video_bitrate(s_webrtc, target);
-            ESP_LOGI(TAG, "set_video_bitrate=%d ret=%d", target, br);
+            /* esp_video 2.3.0 的运行时 set_ctrl 只存值不重配编码器 -> M2M 路径下
+             * 本次会话仍用启动时的 800k@GOP10 预算 (25fps 实际≈2M)。
+             * 直连 esp_h264 路径下 set_bitrate 是**真生效**的 (rc_set_bt_fps),
+             * 所以这里把分档结果真正下发, relay 的 1.75M 才会落地。 */
+#if CONFIG_ESP_WEBRTC_VIDEO_ENC_DIRECT
+            int berr = esp_webrtc_set_video_bitrate(s_webrtc, (uint32_t)target);
+            ESP_LOGI(TAG, "encoder direct(esp_h264) link_target=%d apply=%d", target, berr);
+#else
+            ESP_LOGI(TAG, "encoder budget=800k@GOP10 (actual ~2M); runtime bitrate switch is no-op");
+#endif
         }
-        /* 编码器 QP/GOP 由 v4l2_m2m.c 配置 (I_PERIOD=30, MIN_QP=25, MAX_QP=26),
-         * 通过 V4L2 控件在 v4l2_m2m_init 时设置. */
+        /* M2M 路径: 编码器 QP/GOP 由 v4l2_m2m.c 在 v4l2_m2m_init 时通过 V4L2 控件写入;
+         * 直连路径: 参数在 h264_direct.c 创建编码器时写入, 运行时码率走 set_bitrate。 */
         break;
     case ESP_WEBRTC_EVENT_DISCONNECTED:
         s_connected = false;
@@ -163,6 +280,21 @@ static int webrtc_event_handler(esp_webrtc_event_t *event, void *ctx)
         break;
     }
     return 0;
+}
+
+/* relay 模式仍需设备侧 TURN: 实测"设备仅 STUN(srflx) + 浏览器 TURN"在 esp_peer
+ * agent 上直接 CONNECT_FAILED (relay 远端候选无法在无 TURN 分配时配对)。
+ * 专用 STUN 已把 gather 从 ~1.0s 降到 ~0.33s; TURN 保持双保险。 */
+static void apply_ice_mode(void)
+{
+    if (s_webrtc == NULL) {
+        return;
+    }
+    bool relay = mqtt_signal_relay_only();
+    int ret = esp_webrtc_set_ice_servers(s_webrtc, s_ice, 2);
+    ESP_LOGI(TAG, "ICE mode=%s servers=2 ret=%d (stun=%s turn=%s)",
+             relay ? "RELAY" : "P2P", ret,
+             s_ice[0].stun_url, s_ice[1].stun_url);
 }
 
 /* 浏览器 {"type":"join"} -> CUSTOMIZED("join") -> 建连.
@@ -184,9 +316,13 @@ static void reconnect_task(void *arg)
     for (int rounds = 0; rounds < 3; rounds++) {
         /* 新播放请求优先: 无条件先关旧连接 (含协商中/残留 pc) 再重新 enable */
         esp_webrtc_enable_peer_connection(handle, false);
-        /* 旧连接关闭到重开的最小间隔: 原 500ms, 实测 200ms 足够等 agent 释放资源,
-         * 缩短后每次建连(P2P/中继)都快约 300ms */
-        vTaskDelay(pdMS_TO_TICKS(200));
+        /* 旧连接关闭到重开的最小间隔: 原 500ms, 实测 200ms 足够等 agent 释放资源。
+         * 2026-10-26 首帧延迟: 首次连接(开机后从未 CONNECTED)没有旧 agent 需要释放,
+         * 只等 20ms -> 中继首帧再省 ~180ms; 3s 内刚断开的会话仍等 200ms 保稳。 */
+        int delay_ms = (s_last_conn_us == 0 ||
+                        esp_timer_get_time() - s_last_conn_us > 3000000) ? 20 : 200;
+        vTaskDelay(pdMS_TO_TICKS(delay_ms));
+        apply_ice_mode();   /* P2P: STUN+TURN; relay: 仅 STUN (浏览器 TURN 中继) */
         if (s_webrtc == handle) {
             esp_webrtc_enable_peer_connection(handle, true);
         }
@@ -204,6 +340,57 @@ static void reconnect_task(void *arg)
     s_reconnecting = false;
     if (s_peer_mutex) xSemaphoreGive(s_peer_mutex);
     vTaskDelete(NULL);
+}
+
+/* ==================== offer relay 兜底 (2026-10-09 S3 引入, 本次对齐) ==================== */
+/* 背景: esp_peer ICE gather 时序竞态 —— TURN 分配成功("Get candidate success")与
+ * SDP 组包偶发不同步, 导致 offer 偶尔缺 "typ relay" 候选。无 relay 时: 跨网(蜂窝)
+ * 对端无设备中继可用, 打洞必失败; 局域网直连不受影响。
+ * 策略: mqtt_signal 发现缺 relay 的 offer → webrtc_app_offer_wants_renegotiate():
+ *   - 允许重试(≤2 次且无并发重建): 吞掉该 offer, 异步 disable/enable 重建 → 新 gather
+ *   - 不允许: 返回 false → mqtt_signal 强发保底 (最坏退化为原行为, 不会卡死) */
+
+/* 重协商重建任务 (与 reconnect_task 同款两段式, 复用 s_peer_mutex 串行化) */
+static void offer_reneg_task(void *arg)
+{
+    ESP_LOGW(TAG, "Offer relay 兜底: 重建 peer connection 再 gather (第 %d 次)", s_offer_retry);
+    if (s_peer_mutex) xSemaphoreTake(s_peer_mutex, portMAX_DELAY);
+    esp_webrtc_handle_t handle = s_webrtc;
+    if (handle) {
+        esp_webrtc_enable_peer_connection(handle, false);
+        vTaskDelay(pdMS_TO_TICKS(200));   /* 等 agent 释放资源 (同 reconnect_task) */
+        if (s_webrtc == handle) {
+            esp_webrtc_enable_peer_connection(handle, true);
+        }
+    }
+    s_offer_reneg = false;
+    if (s_peer_mutex) xSemaphoreGive(s_peer_mutex);
+    vTaskDelete(NULL);
+}
+
+/* 供 mqtt_signal 在"offer 缺 relay"时询问: true=吞掉本次 offer(已调度重建),
+ * false=直接发送(重试耗尽/无法重建时强发保底) */
+bool webrtc_app_offer_wants_renegotiate(void)
+{
+    if (s_webrtc == NULL || s_offer_reneg || s_reconnecting) {
+        return false;   /* 未运行/重协商已在进行/join 重建中 → 不强吞 */
+    }
+    if (s_offer_retry >= 2) {
+        return false;   /* 重试耗尽 → 强发保底 (避免对端永远收不到 offer) */
+    }
+    s_offer_retry++;
+    s_offer_reneg = true;
+    if (xTaskCreatePinnedToCore(offer_reneg_task, "offer_reneg", 4096, NULL, 5, NULL, 0) != pdPASS) {
+        s_offer_reneg = false;
+        return false;   /* 任务创建失败 → 强发 */
+    }
+    return true;
+}
+
+/* offer 已带 relay 候选发出 → 清零重试计数 */
+void webrtc_app_offer_relay_ok(void)
+{
+    s_offer_retry = 0;
 }
 
 /* 浏览器 {"type":"bye"} -> CUSTOMIZED("bye") -> 异步断开清理.
@@ -225,6 +412,13 @@ static int on_custom_data(esp_webrtc_custom_data_via_t via, uint8_t *data, int s
     if (via == ESP_WEBRTC_CUSTOM_DATA_VIA_SIGNALING && data) {
         if (size == 4 && memcmp(data, "join", 4) == 0) {
             ESP_LOGI(TAG, "Browser join received, enable peer connection");
+            if (s_connected) {
+                /* 单 peer 模型: 第二个观看端 join 会触发重建并踢掉原观看端。
+                 * 现场必须只保留一个页面 (2026-10-20 修复文档 §6)。 */
+                ESP_LOGW(TAG, "新的观看端 join: 单 peer 模型将踢掉原观看端 (一台设备只支持一个观看者)");
+            }
+            s_offer_retry = 0;   /* 新播放请求: 重置 offer relay 兜底计数 (对齐 S3) */
+            night_mode_report_view();   /* 观看者加入: 同步实时画面状态 (App 角标日夜刷新) */
             if (s_webrtc) {
                 if (s_reconnecting) {
                     /* 新播放请求: 排队 (当前重建完成后自动再重建一次连到最新请求) */
@@ -237,7 +431,7 @@ static int on_custom_data(esp_webrtc_custom_data_via_t via, uint8_t *data, int s
                      * 且直接 enable(true) 会被 esp_webrtc 内部 "协商中防重" 忽略 -> 旧 pc
                      * 残留永远连不上 (实测切换传输模式后死锁). */
                     s_reconnecting = true;
-                    if (xTaskCreate(reconnect_task, "reconnect", 4096, s_webrtc, 5, NULL) != pdPASS) {
+                    if (xTaskCreatePinnedToCore(reconnect_task, "reconnect", 4096, s_webrtc, 5, NULL, 0) != pdPASS) {
                         s_reconnecting = false;
                         ESP_LOGE(TAG, "Failed to create reconnect_task");
                     }
@@ -249,7 +443,7 @@ static int on_custom_data(esp_webrtc_custom_data_via_t via, uint8_t *data, int s
              * (协商中/配对中) 不清理会导致后续 join 全部被防重忽略 (死锁). */
             ESP_LOGI(TAG, "Browser bye received, schedule disconnect");
             if (s_webrtc) {
-                if (xTaskCreate(bye_task, "bye", 4096, NULL, 5, NULL) != pdPASS) {
+                if (xTaskCreatePinnedToCore(bye_task, "bye", 4096, NULL, 5, NULL, 0) != pdPASS) {
                     ESP_LOGE(TAG, "Failed to create bye_task");
                 }
             }
@@ -305,7 +499,12 @@ static void webrtc_app_task(void *arg)
     esp_webrtc_cfg_t cfg = {
         .signaling_impl = mqtt_signaling_get_impl(),
         .signaling_cfg = {
-            .signal_url = (char *)"mqtt://1.15.105.86:1883",
+            /* 信令 broker：实际复用 mqttClient 的唯一连接（见 mqtt_signal.c），
+             * 此处仅作占位，务必与 mqttClient.h 的 MQTT_BROKER_URI 保持一致 */
+            /* 生产环境（2026-11-27 切回） */
+            .signal_url = (char *)"mqtt://mqtt.service.dingdingyu.cn:1883",
+            /* 测试环境（切换时注释上一行、放开本行） */
+            // .signal_url = (char *)"mqtt://1.15.105.86",
             .extra_cfg = &sig_cfg,
             .extra_size = sizeof(sig_cfg),
         },
@@ -320,6 +519,9 @@ static void webrtc_app_task(void *arg)
                 .height = s_video_h,
                 .fps = s_video_fps,
             },
+#if P4_VOICE_TALK_ENABLE
+            /* 音频: ES8311 双向对讲 SEND_RECV (mic -> OPUS -> 浏览器;
+             * 浏览器 -> OPUS -> 解码 -> I2S -> ES8311 -> 喇叭) */
             .audio_info = {
                 .codec = ESP_PEER_AUDIO_CODEC_OPUS,
                 /* ⚠️ 48000: RTP 音频时间戳按 sample_rate 节奏 (实测 ts 增量 960 = 20ms@48k).
@@ -327,10 +529,16 @@ static void webrtc_app_task(void *arg)
                  * opus/48000/2 标准); 若用 16000 -> 浏览器按 48k 时钟播 16k 内容 -> 3 倍速. */
                 .sample_rate = 48000,
             },
+#endif
             .video_dir = ESP_PEER_MEDIA_DIR_SEND_ONLY,
-            /* 音频: ES8311 已焊回 (2026-08-17), 双向对讲 SEND_RECV
-             * (mic -> OPUS -> 浏览器; 浏览器 -> OPUS -> 解码 -> I2S -> ES8311 -> 喇叭) */
+#if P4_VOICE_TALK_ENABLE
             .audio_dir = ESP_PEER_MEDIA_DIR_SEND_RECV,
+#else
+            /* 2026-10-16 产品决策: P4 取消语音对讲 (宏见 audio_board.h) ——
+             * audio_info.codec=0 + audio_dir=NONE: SDP 无音频 m-line,
+             * esp_webrtc pc_start 不建音频 sink, _media_send 跳过音频. */
+            .audio_dir = ESP_PEER_MEDIA_DIR_NONE,
+#endif
             .enable_data_channel = false,
             .no_auto_reconnect = true,   /* 等浏览器 join 再协商 */
             .on_custom_data = on_custom_data,
@@ -364,33 +572,133 @@ static void webrtc_app_task(void *arg)
         vTaskDelete(NULL);
         return;
     }
-    /* 启动即编码: 立即设置视频码率 (直写 V4L2 M2M 编码器) */
-    int br = esp_webrtc_set_video_bitrate(s_webrtc, VIDEO_BITRATE);
-    ESP_LOGI(TAG, "pre-set video_bitrate=%d ret=%d", VIDEO_BITRATE, br);
-    ESP_LOGI(TAG, "WebRTC camera started, room=%s (waiting join)", sa->room);
+    /* 编码器预算在 v4l2_m2m_init/start 之前已写入:
+     *   - M2M 路径: M2M_BITRATE=800k@GOP10 (800k/10 = 10KB/帧, 25fps 实际 ≈2M)
+     *   - 直连路径: h264_direct.c 的 2M@GOP50 (码率即真实目标, 连接后按分档改写) */
+#if CONFIG_ESP_WEBRTC_VIDEO_ENC_DIRECT
+    ESP_LOGI(TAG, "WebRTC camera started, room=%s (waiting join, encoder=direct esp_h264 2M@GOP50)",
+             sa->room);
+#else
+    ESP_LOGI(TAG, "WebRTC camera started, room=%s (waiting join, encoder budget=800k@GOP10≈2M)",
+             sa->room);
+#endif
 
     free(sa);
     vTaskDelete(NULL);
 }
 
+#if CONFIG_RTC_PEER_USE
+/* 从 "stun:host:port" / "turn:host:port?transport=tcp" 解析 host/port。
+ * 与 esp_peer 路径复用同一份 s_stun_url / s_turn_url（含 NVS 覆盖后的值）。 */
+static bool ice_url_host_port(const char *url, char *host, size_t host_cap, uint16_t *port)
+{
+    if (url == NULL || host == NULL || port == NULL) {
+        return false;
+    }
+    const char *p = strchr(url, ':');
+    if (p == NULL) {
+        return false;
+    }
+    p++;
+    const char *end = p;
+    while (*end != 0 && *end != ':' && *end != '?' && *end != '/') {
+        end++;
+    }
+    size_t n = (size_t)(end - p);
+    if (n == 0 || n >= host_cap) {
+        return false;
+    }
+    memcpy(host, p, n);
+    host[n] = '\0';
+    *port = 3478;
+    if (*end == ':') {
+        int v = 0;
+        for (const char *q = end + 1; *q >= '0' && *q <= '9'; q++) {
+            v = v * 10 + (*q - '0');
+        }
+        if (v > 0 && v <= 65535) {
+            *port = (uint16_t)v;
+        }
+    }
+    return true;
+}
+
+/* rtc_peer 初始化: 注入 STUN/TURN 并建会话锁 (发布回调由 mqtt_signal 注入) */
+static void rtc_link_apply_ice(void)
+{
+    char host[64];
+    uint16_t port = 3478;
+    if (ice_url_host_port(s_stun_url, host, sizeof(host), &port)) {
+        rtc_link_set_stun(host, port);
+    }
+    port = 3478;
+    if (ice_url_host_port(s_turn_url, host, sizeof(host), &port)) {
+        rtc_link_set_turn(host, port, s_turn_user, s_turn_psw);
+    }
+    rtc_link_init();
+}
+#endif
+
+#if CONFIG_RTC_PEER_USE
+/* rtc_peer 链路建立回调 (移植自 p4cam): esp_peer 的 CONNECTED 回调在 rtc 路径下不会
+ * 触发, 所以按实际路径 (relay / 私网 P2P / 公网 P2P) 下发码率档位的工作挪到这里。
+ * 由 esp_webrtc.c 以弱符号调用。 */
+void webrtc_app_on_rtc_link_up(void)
+{
+    if (s_webrtc == NULL) {
+        return;
+    }
+    rtc_link_debug_t dbg;
+    memset(&dbg, 0, sizeof(dbg));
+    rtc_link_get_debug(&dbg);
+    bool is_turn = (dbg.relay_path != 0);
+    bool is_lan = false;
+    if (!is_turn && dbg.remote_ip[0] != 0) {
+        unsigned o1 = 0, o2 = 0;
+        if (sscanf(dbg.remote_ip, "%u.%u", &o1, &o2) == 2) {
+            is_lan = (o1 == 10) ||
+                     (o1 == 192 && o2 == 168) ||
+                     (o1 == 172 && o2 >= 16 && o2 <= 31) ||
+                     (o1 == 100 && o2 >= 64 && o2 <= 127);
+        }
+    }
+    int target = VIDEO_BITRATE;
+    if (is_turn) {
+        target = RELAY_BITRATE;
+    } else if (is_lan) {
+        target = LAN_BITRATE;
+    }
+    esp_err_t berr = esp_webrtc_set_video_bitrate(s_webrtc, (uint32_t)target);
+    ESP_LOGI(TAG, "[RTC] link up remote=%s:%u path=%s link_target=%d apply=%d",
+             dbg.remote_ip[0] ? dbg.remote_ip : "?", dbg.remote_port,
+             is_turn ? "RELAY(TURN)" : (is_lan ? "LAN" : "WAN"), target, (int)berr);
+}
+#endif /* CONFIG_RTC_PEER_USE */
+
+/* 启动入口 */
 int webrtc_app_start(const char *room_id)
 {
     if (s_webrtc != NULL) {
         ESP_LOGW(TAG, "Already started");
         return 0;
     }
+    /* 装载配网下发的 TURN 配置 (此处在内部 RAM 线程; PSRAM 栈任务禁读 NVS) */
+    load_turn_cfg();
+#if CONFIG_RTC_PEER_USE
+    /* 自研 rtc_peer: 复用上面解析出的 STUN/TURN (与 esp_peer 路径同源) */
+    rtc_link_apply_ice();
+#endif
     start_arg_t *sa = calloc(1, sizeof(start_arg_t));
     if (sa == NULL) {
         return -1;
     }
     if (room_id) {
         strncpy(sa->room, room_id, sizeof(sa->room) - 1);
-        strncpy(s_room, room_id, sizeof(s_room) - 1);
     } else {
         strncpy(sa->room, "default", sizeof(sa->room) - 1);
     }
     /* 大栈任务: esp_webrtc_open 内部有证书生成等重计算 */
-    if (xTaskCreate(webrtc_app_task, "webrtc_app", 32 * 1024, sa, 5, NULL) != pdPASS) {
+    if (xTaskCreatePinnedToCore(webrtc_app_task, "webrtc_app", 32 * 1024, sa, 5, NULL, 0) != pdPASS) {
         free(sa);
         return -1;
     }

@@ -1,0 +1,33 @@
+menu "RTC Peer (self-developed WebRTC stack, ported from p4cam)"
+
+    config RTC_PEER_ENABLE
+        bool "Compile rtc_peer (STUN / ICE / TURN / DTLS / SRTP / RTP / RTCP / SDP)"
+        default n
+        help
+            Ported from p4cam (ESP_CAM_AllInOne). Replaces the prebuilt esp_peer
+            library with a source-available stack so that ICE/TURN nomination and
+            DTLS can be tuned (esp_peer takes ~2.4 s for relay nomination).
+
+            When disabled the component only provides headers (no code linked).
+
+    config RTC_PEER_USE
+        bool "Route signaling and media through rtc_peer (instead of esp_peer)"
+        depends on RTC_PEER_ENABLE
+        default n
+        help
+            - mqtt_signal: join/answer/candidate/bye go to rtc_link_*
+            - esp_webrtc:  video frames are sent via rtc_link_send_video()
+            - esp_peer keeps being created (media path unused) so that a failed
+              rtc_peer session can fall back without a reboot.
+
+            Rollback: unset this option and rebuild.
+
+    config RTC_PEER_SELFTEST
+        bool "Compile rtc_peer built-in selftest (rtp/stun/rtcp/sdp/ice/turn/dtls)"
+        depends on RTC_PEER_ENABLE
+        default n
+        help
+            Adds ~500 lines. The selftest must NOT run on boot (it breaks the
+            esp_peer path), it is only reachable via debug command when enabled.
+
+endmenu

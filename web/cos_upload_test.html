@@ -1,0 +1,442 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>COS 临时密钥上传测试</title>
+<style>
+  :root {
+    --bg: #0b1220; --card: #141d30; --border: #26334a; --text: #e2e8f0; --sub: #8aa0b8;
+    --accent: #2f9dff; --green: #34d399; --red: #f87171; --yellow: #fbbf24; --input-bg: #0b1220;
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text);
+         display: flex; flex-direction: column; align-items: center; min-height: 100vh; padding: 28px 16px 40px; }
+  h1 { font-size: 22px; margin-bottom: 6px; color: var(--accent); letter-spacing: .5px; font-weight: 700; }
+  .subtitle { font-size: 12px; color: var(--sub); margin-bottom: 22px; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 16px; padding: 20px 22px;
+          width: 100%; max-width: 720px; margin-bottom: 18px; box-shadow: 0 10px 30px rgba(0,0,0,.35); }
+  .card h2 { font-size: 15px; margin-bottom: 14px; color: var(--text); font-weight: 700; }
+  .card h2 .idx { color: var(--accent); margin-right: 6px; }
+  .field { margin-bottom: 14px; }
+  .field > label { display: block; font-size: 12px; margin-bottom: 6px; color: var(--sub);
+                   font-weight: 600; letter-spacing: .4px; }
+  textarea, input[type=text] { width: 100%; padding: 11px 13px; border-radius: 10px; border: 1px solid var(--border);
+          background: var(--input-bg); color: var(--text); font-size: 13px; outline: none; transition: border-color .15s;
+          font-family: 'Cascadia Code', Consolas, monospace; }
+  textarea { min-height: 110px; resize: vertical; line-height: 1.5; }
+  textarea:focus, input[type=text]:focus { border-color: var(--accent); }
+  input[type=file] { font-size: 13px; color: var(--sub); }
+  input[type=file]::file-selector-button { padding: 8px 16px; border: none; border-radius: 8px; margin-right: 12px;
+          background: #1f2c44; color: var(--text); font-size: 13px; cursor: pointer; }
+  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .btn { padding: 10px 22px; border: none; border-radius: 10px; font-size: 14px; font-weight: 600; cursor: pointer;
+         background: var(--accent); color: #fff; transition: opacity .15s, transform .06s; }
+  .btn:hover:not(:disabled) { opacity: .88; }
+  .btn:active:not(:disabled) { transform: scale(.97); }
+  .btn:disabled { background: #334155; cursor: not-allowed; opacity: .55; }
+  .btn.ghost { background: #1f2c44; }
+  .status { font-size: 13px; margin-top: 10px; color: var(--sub); min-height: 18px; }
+  .status.ok { color: var(--green); } .status.err { color: var(--red); } .status.warn { color: var(--yellow); }
+  .hint { font-size: 12px; color: #5b7089; margin-top: 6px; line-height: 1.6; }
+  .warn-box { background: rgba(251,191,36,.08); border: 1px solid rgba(251,191,36,.35); border-radius: 10px;
+              padding: 12px 14px; font-size: 12px; color: #e8c56a; line-height: 1.7; }
+  .warn-box code { background: #0b1220; padding: 1px 5px; border-radius: 4px; color: #7dd3fc;
+                   font-family: 'Cascadia Code', Consolas, monospace; }
+  .kv { background: var(--input-bg); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px;
+        font-size: 12.5px; font-family: 'Cascadia Code', Consolas, monospace; line-height: 1.9;
+        word-break: break-all; display: none; }
+  .kv.show { display: block; }
+  .kv .k { color: #94a3b8; } .kv .v { color: #4ade80; } .kv .v.warn { color: var(--yellow); } .kv .v.err { color: var(--red); }
+  #logPanel { background: var(--input-bg); border: 1px solid var(--border); border-radius: 10px;
+              padding: 12px; font-size: 12px; font-family: 'Cascadia Code', Consolas, monospace;
+              color: #7dd3fc; line-height: 1.7; white-space: pre-wrap; word-break: break-all;
+              max-height: 260px; min-height: 60px; overflow-y: auto; }
+  #logPanel .t { color: #64748b; }
+  #logPanel .ok { color: var(--green); } #logPanel .err { color: var(--red); } #logPanel .warn { color: var(--yellow); }
+  progress { width: 100%; height: 8px; margin-top: 10px; display: none; accent-color: var(--accent); }
+  .link-btn { display: inline-block; margin-top: 8px; margin-right: 8px; padding: 7px 14px; border-radius: 8px;
+              background: #1f2c44; color: #7dd3fc; font-size: 12px; text-decoration: none; cursor: pointer; border: none; }
+  .link-btn:hover { background: #27364f; }
+</style>
+</head>
+<body>
+  <h1>COS 临时密钥上传测试</h1>
+  <div class="subtitle">粘贴设备收到的 tempkey JSON（或 /api/cos/sts-token 返回）→ 解析 → 直接上传图片验证密钥可用性</div>
+
+  <div class="card">
+    <div class="warn-box">
+      ⚠️ 浏览器直传 COS 需在 <b>COS 控制台 → 存储桶 → 安全配置 → 跨域访问 CORS</b> 添加规则，
+      否则会被浏览器拦截（报网络错误）。建议配置：<br>
+      AllowedOrigin: <code>*</code>（或本页地址） &nbsp; AllowedMethod: <code>PUT, GET, HEAD</code> &nbsp;
+      AllowedHeader: <code>*</code>（含 Authorization、x-cos-security-token）<br>
+      ExposeHeader: <code>ETag, x-cos-request-id</code> &nbsp; MaxAgeSeconds: <code>600</code>
+    </div>
+  </div>
+
+  <!-- ① 粘贴解析 -->
+  <div class="card">
+    <h2><span class="idx">①</span>粘贴临时密钥 JSON</h2>
+    <div class="field">
+      <label>Tempkey JSON（支持设备下发报文 / API 响应 {code,msg,data} / 裸密钥对象）</label>
+      <textarea id="jsonInput" spellcheck="false" placeholder='示例（设备 device/{no}/cmd 收到的报文）：
+{
+  "type": "tempkey",
+  "tmpSecretId": "AKIDxxxxxxxx",
+  "tmpSecretKey": "xxxxxxxx",
+  "sessionToken": "xxxxxxxx",
+  "startTime": 1757500000,
+  "expiredTime": 1757500600,
+  "bucket": "pet-iot-1250000000",
+  "region": "ap-guangzhou",
+  "endpoint": "https://pet-iot-1250000000.cos.ap-guangzhou.myqcloud.com",
+  "prefix": "camera/DDY_3CDC7593854E/"
+}'></textarea>
+    </div>
+    <div class="row">
+      <button class="btn" id="parseBtn">解析密钥</button>
+      <button class="btn ghost" id="clearBtn">清空</button>
+    </div>
+    <div class="status" id="parseStatus"></div>
+    <div class="kv" id="parseResult"></div>
+  </div>
+
+  <!-- ② 上传 -->
+  <div class="card">
+    <h2><span class="idx">②</span>上传图片测试</h2>
+    <div class="field">
+      <label>选择图片</label>
+      <input type="file" id="fileInput" accept="image/*">
+    </div>
+    <div class="field">
+      <label>对象 Key（默认 {prefix}{时间戳}_{文件名}，可修改；必须在上传授权前缀内）</label>
+      <input type="text" id="keyInput" spellcheck="false" placeholder="camera/DDY_xxxx/20260910_213000.jpg">
+    </div>
+    <div class="row">
+      <button class="btn" id="uploadBtn" disabled>上传到 COS</button>
+      <span class="status" id="uploadStatus" style="margin:0"></span>
+    </div>
+    <progress id="uploadProgress" max="100" value="0"></progress>
+    <div class="kv" id="uploadResult"></div>
+  </div>
+
+  <!-- ③ 日志 -->
+  <div class="card">
+    <h2><span class="idx">③</span>日志</h2>
+    <div id="logPanel"></div>
+  </div>
+
+<script>
+'use strict';
+
+/* ============================== 基础工具 ============================== */
+const $ = (id) => document.getElementById(id);
+
+function hex(buffer) {
+  return Array.from(new Uint8Array(buffer)).map(b => b.toString(16).padStart(2, '0')).join('');
+}
+/** 等价 PHP rawurlencode（RFC3986，encodeURIComponent 基础上补 !'()*） */
+function rawUrlEncode(str) {
+  return encodeURIComponent(str).replace(/[!'()*]/g, c => '%' + c.charCodeAt(0).toString(16).toUpperCase());
+}
+async function sha1Hex(str) {
+  return hex(await crypto.subtle.digest('SHA-1', new TextEncoder().encode(str)));
+}
+async function hmacSha1Hex(keyStr, dataStr) {
+  const key = await crypto.subtle.importKey(
+    'raw', new TextEncoder().encode(keyStr), { name: 'HMAC', hash: 'SHA-1' }, false, ['sign']);
+  return hex(await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(dataStr)));
+}
+/** 对象 key 编码（与 PHP SDK encodeKey() 一致：rawurlencode 后还原 /） */
+function encodeKey(key) {
+  return rawUrlEncode(key).replace(/%2F/g, '/');
+}
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+function log(msg, cls) {
+  const ts = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+  const line = document.createElement('div');
+  line.innerHTML = `<span class="t">[${ts}]</span> <span class="${cls || ''}">${escapeHtml(msg)}</span>`;
+  $('logPanel').appendChild(line);
+  $('logPanel').scrollTop = $('logPanel').scrollHeight;
+}
+
+/* ==================== COS 请求签名（对齐官方 PHP SDK Signature.php） ==================== */
+/**
+ * 生成 q-sign-algorithm=sha1 授权串
+ * @param opt {secretId, secretKey, method, host, path, headerPairs:[[k,v]], signTime:"start;end"}
+ */
+async function buildAuthorization(opt) {
+  const { secretId, secretKey, method, path, headerPairs, signTime } = opt;
+
+  // HeaderList / HttpHeaders（小写名，值 rawurlencode，按字典序，& 连接）
+  const headerArr = headerPairs.map(([k, v]) => [String(k).toLowerCase(), rawUrlEncode(String(v))]);
+  headerArr.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  const headerList    = headerArr.map(h => h[0]).join(';');
+  const httpHeaders   = headerArr.map(h => `${h[0]}=${h[1]}`).join('&');
+
+  // HttpString（path 用未编码原始值）
+  const httpString      = `${method.toLowerCase()}\n${path}\n\n${httpHeaders}\n`;
+  const sha1edHttpString = await sha1Hex(httpString);
+
+  // StringToSign / Signature
+  const stringToSign = `sha1\n${signTime}\n${sha1edHttpString}\n`;
+  const signKey      = await hmacSha1Hex(secretKey, signTime);
+  const signature    = await hmacSha1Hex(signKey, stringToSign);
+
+  const authorization = `q-sign-algorithm=sha1&q-ak=${secretId}&q-sign-time=${signTime}` +
+    `&q-key-time=${signTime}&q-header-list=${headerList}&q-url-param-list=&q-signature=${signature}`;
+
+  return { authorization, headerList, httpHeaders, httpString, sha1edHttpString, stringToSign, signKey, signature };
+}
+
+/** 签名时间：start=now-60s，end=密钥过期时间（兜底 now+1h） */
+function makeSignTime(expiredTime) {
+  const now = Math.floor(Date.now() / 1000);
+  const end = (expiredTime && expiredTime > now) ? expiredTime : now + 3600;
+  return `${now - 60};${end}`;
+}
+
+/** 生成 PUT 上传所需（url + Authorization） */
+async function signPut(tempKey, keyPath, contentType) {
+  const host     = new URL(tempKey.endpoint).host;
+  const signTime = makeSignTime(tempKey.expiredTime);
+  const auth = await buildAuthorization({
+    secretId: tempKey.tmpSecretId, secretKey: tempKey.tmpSecretKey,
+    method: 'put', host, path: '/' + keyPath,
+    headerPairs: [['host', host], ['content-type', contentType || 'application/octet-stream']],
+    signTime,
+  });
+  const url = `${tempKey.endpoint.replace(/\/+$/, '')}/${encodeKey(keyPath)}`;
+  return { url, authorization: auth.authorization, signTime };
+}
+
+/** 生成 GET 预签名 URL（预览用，有效期同密钥） */
+async function signGetUrl(tempKey, keyPath) {
+  const host     = new URL(tempKey.endpoint).host;
+  const signTime = makeSignTime(tempKey.expiredTime);
+  const auth = await buildAuthorization({
+    secretId: tempKey.tmpSecretId, secretKey: tempKey.tmpSecretKey,
+    method: 'get', host, path: '/' + keyPath,
+    headerPairs: [['host', host]],
+    signTime,
+  });
+  const url = `${tempKey.endpoint.replace(/\/+$/, '')}/${encodeKey(keyPath)}` +
+    `?sign=${rawUrlEncode(auth.authorization)}` +
+    (tempKey.sessionToken ? `&x-cos-security-token=${rawUrlEncode(tempKey.sessionToken)}` : '');
+  return url;
+}
+
+/* ============================== JSON 解析 ============================== */
+function parseTempKeyJson(raw) {
+  let obj;
+  try {
+    obj = JSON.parse(raw);
+  } catch (e) {
+    throw new Error('JSON 解析失败：' + e.message);
+  }
+  if (!obj || typeof obj !== 'object') throw new Error('JSON 根节点不是对象');
+  // 兼容 API 响应包装 { code, msg, data }
+  if (obj.data && typeof obj.data === 'object') obj = obj.data;
+
+  const pick = (o, keys) => {
+    for (const k of keys) {
+      if (o[k] !== undefined && o[k] !== null && o[k] !== '') return o[k];
+    }
+    return '';
+  };
+
+  const tmpSecretId  = String(pick(obj, ['tmpSecretId', 'TmpSecretId', 'SecretId']) || '');
+  const tmpSecretKey = String(pick(obj, ['tmpSecretKey', 'TmpSecretKey', 'SecretKey']) || '');
+  const sessionToken = String(pick(obj, ['sessionToken', 'SessionToken', 'SecurityToken', 'Token']) || '');
+  const bucket       = String(pick(obj, ['bucket', 'Bucket']) || '');
+  const region       = String(pick(obj, ['region', 'Region']) || '');
+
+  let endpoint = String(pick(obj, ['endpoint', 'Endpoint']) || '');
+  const domain = String(pick(obj, ['domain', 'Domain']) || '');
+  if (!endpoint && domain && /\.cos\./i.test(domain)) endpoint = domain;   // API 响应的桶域名
+  if (!endpoint && bucket && region) endpoint = `https://${bucket}.cos.${region}.myqcloud.com`;
+  if (endpoint && !/^https?:\/\//i.test(endpoint)) endpoint = 'https://' + endpoint;
+  endpoint = endpoint.replace(/\/+$/, '');
+
+  let prefix = String(pick(obj, ['prefix', 'Prefix']) || '');
+  let startTime   = Number(pick(obj, ['startTime', 'StartTime']) || 0) || 0;
+  let expiredTime = Number(pick(obj, ['expiredTime', 'ExpiredTime']) || 0) || 0;
+  if (startTime > 1e12) startTime = Math.floor(startTime / 1000);      // 毫秒 → 秒
+  if (expiredTime > 1e12) expiredTime = Math.floor(expiredTime / 1000);
+
+  if (!tmpSecretId || !tmpSecretKey || !sessionToken) {
+    throw new Error('缺少密钥字段：tmpSecretId / tmpSecretKey / sessionToken');
+  }
+  if (!endpoint) {
+    throw new Error('无法确定 endpoint（需包含 endpoint 字段，或同时包含 bucket + region）');
+  }
+  return { tmpSecretId, tmpSecretKey, sessionToken, bucket, region, endpoint, prefix, startTime, expiredTime };
+}
+
+/* ============================== 页面状态 ============================== */
+let tempKey = null;
+
+function fmtTime(sec) {
+  if (!sec) return '-';
+  return new Date(sec * 1000).toLocaleString('zh-CN', { hour12: false });
+}
+
+$('parseBtn').addEventListener('click', () => {
+  try {
+    tempKey = parseTempKeyJson($('jsonInput').value.trim());
+    const now = Math.floor(Date.now() / 1000);
+    const left = tempKey.expiredTime ? (tempKey.expiredTime - now) : null;
+    const leftStr = left === null ? '-' : (left > 0 ? `${left}s` : '已过期');
+    const leftCls = left !== null && left <= 0 ? 'err' : (left !== null && left < 120 ? 'warn' : '');
+
+    $('parseResult').innerHTML = [
+      ['endpoint', escapeHtml(tempKey.endpoint)],
+      ['bucket', escapeHtml(tempKey.bucket || '-')],
+      ['region', escapeHtml(tempKey.region || '-')],
+      ['prefix', escapeHtml(tempKey.prefix || '-')],
+      ['有效期', `${fmtTime(tempKey.startTime)} ~ ${fmtTime(tempKey.expiredTime)}（剩余 <span class="v ${leftCls}">${leftStr}</span>）`],
+      ['tmpSecretId', escapeHtml(tempKey.tmpSecretId.slice(0, 8) + '****' + tempKey.tmpSecretId.slice(-4))],
+      ['sessionToken', escapeHtml(tempKey.sessionToken.slice(0, 8) + '****（' + tempKey.sessionToken.length + ' 字符）')],
+    ].map(([k, v]) => `<div><span class="k">${k}:</span> <span class="v">${v}</span></div>`).join('');
+    $('parseResult').classList.add('show');
+    $('parseStatus').textContent = '✅ 解析成功';
+    $('parseStatus').className = 'status ok';
+    $('uploadBtn').disabled = false;
+    log(`解析成功 endpoint=${tempKey.endpoint} prefix=${tempKey.prefix || '-'}`, 'ok');
+    if (tempKey.expiredTime && tempKey.expiredTime <= now) {
+      log('⚠️ 密钥已过期，请重新获取后再上传', 'warn');
+    }
+  } catch (e) {
+    tempKey = null;
+    $('parseResult').classList.remove('show');
+    $('parseStatus').textContent = '❌ ' + e.message;
+    $('parseStatus').className = 'status err';
+    $('uploadBtn').disabled = true;
+    log('解析失败：' + e.message, 'err');
+  }
+});
+
+$('clearBtn').addEventListener('click', () => {
+  $('jsonInput').value = '';
+  $('fileInput').value = '';
+  $('keyInput').value = '';
+  $('parseResult').classList.remove('show');
+  $('uploadResult').classList.remove('show');
+  $('parseStatus').textContent = '';
+  $('uploadStatus').textContent = '';
+  tempKey = null;
+  $('uploadBtn').disabled = true;
+  log('已清空');
+});
+
+/* 选择文件 → 自动填默认 key */
+$('fileInput').addEventListener('change', () => {
+  const file = $('fileInput').files[0];
+  if (!file || !tempKey) return;
+  const ts = new Date().toLocaleString('zh-CN', { hour12: false })
+    .replace(/[/:\s]/g, '-').replace(/,/g, '');   // 2026-09-10-21-30-00
+  let prefix = tempKey.prefix || '';
+  if (prefix && !prefix.endsWith('/')) prefix += '/';
+  $('keyInput').value = `${prefix}${ts}_${file.name}`;
+  log(`选择文件 ${file.name} (${(file.size / 1024).toFixed(1)} KB, ${file.type || '未知类型'})`);
+});
+
+/* ============================== 上传 ============================== */
+function xhrPut(url, file, authorization, token, contentType) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('PUT', url, true);
+    xhr.setRequestHeader('Content-Type', contentType);
+    xhr.setRequestHeader('Authorization', authorization);
+    if (token) xhr.setRequestHeader('x-cos-security-token', token);
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable) {
+        const p = Math.round(e.loaded / e.total * 100);
+        $('uploadProgress').value = p;
+        $('uploadStatus').textContent = `上传中… ${p}%`;
+      }
+    };
+    xhr.onload  = () => resolve({ status: xhr.status, statusText: xhr.statusText,
+                                  etag: xhr.getResponseHeader('ETag'), body: xhr.responseText });
+    xhr.onerror = () => reject(new Error('网络错误（可能是 CORS 未配置 / 域名不可达 / 密钥过期）'));
+    xhr.ontimeout = () => reject(new Error('请求超时'));
+    xhr.send(file);
+  });
+}
+
+$('uploadBtn').addEventListener('click', async () => {
+  const file = $('fileInput').files[0];
+  const key  = $('keyInput').value.trim().replace(/^\/+/, '');
+
+  if (!tempKey) { alert('请先解析临时密钥 JSON'); return; }
+  if (tempKey.expiredTime && tempKey.expiredTime <= Math.floor(Date.now() / 1000)) {
+    alert('临时密钥已过期（有效期 10 分钟），请重新获取后再上传');
+    return;
+  }
+  if (!file)    { alert('请先选择图片文件'); return; }
+  if (!key)     { alert('请填写对象 Key'); return; }
+
+  $('uploadBtn').disabled = true;
+  $('uploadProgress').style.display = 'block';
+  $('uploadProgress').value = 0;
+  $('uploadResult').classList.remove('show');
+
+  try {
+    const contentType = file.type || 'application/octet-stream';
+    const { url, authorization, signTime } = await signPut(tempKey, key, contentType);
+    log(`签名完成 signTime=${signTime}`);
+    log(`PUT ${url}`);
+
+    const t0 = Date.now();
+    const res = await xhrPut(url, file, authorization, tempKey.sessionToken, contentType);
+    const cost = Date.now() - t0;
+
+    if (res.status >= 200 && res.status < 300) {
+      $('uploadStatus').textContent = `✅ 上传成功（HTTP ${res.status}，${cost}ms）`;
+      $('uploadStatus').className = 'status ok';
+      log(`上传成功 HTTP ${res.status} ETag=${res.etag || '(未暴露)'} 耗时 ${cost}ms`, 'ok');
+
+      const previewUrl = await signGetUrl(tempKey, key);
+      const plainUrl   = `${tempKey.endpoint}/${encodeKey(key)}`;
+      $('uploadResult').innerHTML = [
+        ['对象 Key', escapeHtml(key)],
+        ['HTTP', `${res.status} ${escapeHtml(res.statusText || '')}`],
+        ['ETag', escapeHtml(res.etag || '（未暴露，需配置 ExposeHeader: ETag）')],
+        ['耗时', cost + ' ms'],
+        ['直链（私有桶不可直接访问）', escapeHtml(plainUrl)],
+      ].map(([k, v]) => `<div><span class="k">${k}:</span> <span class="v">${v}</span></div>`).join('') +
+        `<button class="link-btn" id="openPreview">🔍 新窗口打开（签名预览，有效至密钥过期）</button>` +
+        `<button class="link-btn" id="copyKey">复制 Key</button>`;
+      $('uploadResult').classList.add('show');
+
+      $('openPreview').addEventListener('click', () => window.open(previewUrl, '_blank'));
+      $('copyKey').addEventListener('click', async () => {
+        await navigator.clipboard.writeText(key);
+        log('Key 已复制到剪贴板', 'ok');
+      });
+    } else {
+      $('uploadStatus').textContent = `❌ 上传失败（HTTP ${res.status}）`;
+      $('uploadStatus').className = 'status err';
+      $('uploadResult').innerHTML = `<div><span class="k">HTTP:</span> <span class="v err">${res.status} ${escapeHtml(res.statusText || '')}</span></div>` +
+        (res.body ? `<div><span class="k">响应:</span> <span class="v err">${escapeHtml(res.body.slice(0, 500))}</span></div>` : '');
+      $('uploadResult').classList.add('show');
+      log(`上传失败 HTTP ${res.status} ${res.statusText || ''}\n${(res.body || '').slice(0, 500)}`, 'err');
+    }
+  } catch (e) {
+    $('uploadStatus').textContent = '❌ ' + e.message;
+    $('uploadStatus').className = 'status err';
+    log('上传异常：' + e.message, 'err');
+  } finally {
+    $('uploadBtn').disabled = false;
+  }
+});
+
+/* ============================== 调试接口（自动化测试用） ============================== */
+window.__cosTest = { parseTempKeyJson, buildAuthorization, signPut, signGetUrl, encodeKey, rawUrlEncode, sha1Hex, hmacSha1Hex };
+
+log('页面就绪。粘贴 tempkey JSON 后点击「解析密钥」');
+</script>
+</body>
+</html>

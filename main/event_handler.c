@@ -58,7 +58,14 @@ void mqtt_event_handler_cb(const mqtt_client_event_t *event) {
             mqtt_client_publish_async(evt_topic, js, 0, false);
             cJSON_free(js);
             cJSON_Delete(json);
+            /* 重启后回执（2026-11-26）：info(version) 发出后，若本次开机是 OTA 重启，
+             * 由这里比对目标版本 → confirm(code, ok|no)。P4 自升级的成功判据落在"重启后"
+             * 而不是"写完分区那一刻"。无待确认记录时立即返回。 */
+            ota_p4_pending_reconcile();
         }
+        /* §5-H.4/H3：P4 自身 info 发完后，按序补发启动期缓存的 MCU 上行
+         * （MCU 的 info / boot_rst_* 等，在 MQTT 就绪前已缓存） */
+        mcu_uplink_on_connected();
         /* WebRTC 信令复用本 MQTT 连接: 通知订阅 device/{id}/cmd + 上报 ICE/信令已连接 */
         mqtt_signal_on_connected();
         break;
@@ -71,8 +78,10 @@ void mqtt_event_handler_cb(const mqtt_client_event_t *event) {
             memcpy(buf, event->data_received.data, event->data_received.length);
             buf[event->data_received.length] = '\0';
             /* 统一主题 device/{device_id}/cmd: 按消息 type 路由.
-             * 信令类型 (join/answer/candidate/bye/night/led) -> mqtt_signal_on_data()
-             * 其余业务 -> analysis_mqtt_data() */
+             * 信令类型 (join/answer/candidate/bye/led) -> mqtt_signal_on_data()
+             * 其余业务 (含 night) -> analysis_mqtt_data()
+             * ⚠️ 2026-09-25: `night` 从信令通道**迁到业务通道** —— 改为带 code 下发、
+             *    设备回 confirm（与 clean/mode/config/capture 同一可靠性模型，App 等回执）*/
             /* ⚠️ 在 cJSON_Delete(root) 之前完成 type 判断:
              * type 指向 cJSON 树内部内存, 删除后即为悬垂指针,
              * 双核下另一核 malloc 可能复用该内存 -> strcmp 读到垃圾
@@ -85,7 +94,7 @@ void mqtt_event_handler_cb(const mqtt_client_event_t *event) {
                 is_signal = type &&
                     (strcmp(type, "join") == 0 || strcmp(type, "answer") == 0 ||
                      strcmp(type, "candidate") == 0 || strcmp(type, "bye") == 0 ||
-                     strcmp(type, "night") == 0 || strcmp(type, "led") == 0);
+                     strcmp(type, "led") == 0);
                 cJSON_Delete(root);
             }
             if (is_signal) {
@@ -189,6 +198,8 @@ void time_sync_callback(struct timeval *tv) {
     if (!time_synced) {
         time_synced = true;
     }
+    /* §5-H.2/H1-B：刚拿到准时刻，立即给 CH32 下发一次 time（让时间尽快到 MCU） */
+    mcu_time_send_now();
 }
 
 // ============ 恢复出厂设置 ============

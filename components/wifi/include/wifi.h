@@ -11,6 +11,7 @@
 #include "nvs_flash.h"
 #include "nvskv.h"
 #include "syncTime.h"
+#include <stdbool.h>
 #include <stdio.h>
 
 // 你的 Wi-Fi 凭证
@@ -40,6 +41,13 @@ void deinit_wifi(void);
  * 避免一直重连旧 WiFi 干扰配网流程。init_wifi 重新配网后自动复位。
  */
 void wifi_stop_auto_reconnect(void);
+
+/**
+ * @brief 是否已获得 IPv4 地址
+ * 仅 `esp_wifi_sta_get_ap_info()` 只能判断"已关联"；关联成功但 DHCP 失败时
+ * 它仍返回 ESP_OK，因此监控/重连逻辑必须额外判断本函数。
+ */
+bool wifi_has_ip(void);
 
 /* ==================== WiFi 扫描（配网用，结果由 BLE 回传 App） ==================== */
 

@@ -1,5 +1,6 @@
 #include "mqttClient.h"
 #include "bles.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -61,6 +62,66 @@ static void mqtt_op_lock_give(void) {
     }
 }
 
+/* 分片丢弃状态 (文档 §15.2): esp-mqtt 载荷超过 buffer.size(8192) 时分多个事件投递,
+ * 逐片交给上层会被当成多条截断消息 -> cJSON 解析失败(静默失败), 极易误判为
+ * "设备/后端协议出错"。这里整条丢弃并告警, 状态保持到最后一个分片。 */
+static bool s_frag_drop = false;
+
+/* 订阅幂等化 (文档 §14.1①): event_handler.c 与 mqtt_signal.c 会各订阅一次
+ * device/{id}/cmd (重叠订阅, broker 可能重复投递 -> join/answer 处理两次)。
+ * 记录本连接已订阅的主题, 重复订阅直接跳过; CONNECTED/DISCONNECTED/unsubscribe
+ * 时同步维护 (clean session 重连后订阅已丢, 必须允许重新订阅)。 */
+#define MQTT_SUB_CACHE_MAX 6
+#define MQTT_SUB_TOPIC_MAX 96
+static char s_sub_cache[MQTT_SUB_CACHE_MAX][MQTT_SUB_TOPIC_MAX];
+static int  s_sub_cache_n = 0;
+static portMUX_TYPE s_sub_lock = portMUX_INITIALIZER_UNLOCKED;
+
+static void sub_cache_reset(void) {
+    portENTER_CRITICAL(&s_sub_lock);
+    s_sub_cache_n = 0;
+    portEXIT_CRITICAL(&s_sub_lock);
+}
+
+/* true = 本连接已订阅过 (应跳过); false = 新订阅, 已登记 */
+static bool sub_cache_check_and_add(const char *topic) {
+    bool dup = false;
+    portENTER_CRITICAL(&s_sub_lock);
+    for (int i = 0; i < s_sub_cache_n; i++) {
+        if (strcmp(s_sub_cache[i], topic) == 0) {
+            dup = true;
+            break;
+        }
+    }
+    if (!dup) {
+        int slot = (s_sub_cache_n < MQTT_SUB_CACHE_MAX) ? s_sub_cache_n : (MQTT_SUB_CACHE_MAX - 1);
+        if (s_sub_cache_n >= MQTT_SUB_CACHE_MAX) {
+            /* 满: 滑窗淘汰最旧 */
+            memmove(s_sub_cache[0], s_sub_cache[1], sizeof(s_sub_cache[0]) * (MQTT_SUB_CACHE_MAX - 1));
+        } else {
+            s_sub_cache_n++;
+        }
+        strncpy(s_sub_cache[slot], topic, MQTT_SUB_TOPIC_MAX - 1);
+        s_sub_cache[slot][MQTT_SUB_TOPIC_MAX - 1] = '\0';
+    }
+    portEXIT_CRITICAL(&s_sub_lock);
+    return dup;
+}
+
+static void sub_cache_remove(const char *topic) {
+    portENTER_CRITICAL(&s_sub_lock);
+    for (int i = 0; i < s_sub_cache_n; i++) {
+        if (strcmp(s_sub_cache[i], topic) == 0) {
+            for (int j = i; j < s_sub_cache_n - 1; j++) {
+                memcpy(s_sub_cache[j], s_sub_cache[j + 1], MQTT_SUB_TOPIC_MAX);
+            }
+            s_sub_cache_n--;
+            break;
+        }
+    }
+    portEXIT_CRITICAL(&s_sub_lock);
+}
+
 // MQTT事件处理函数
 static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_t event_id, void *event_data);
 
@@ -81,6 +142,9 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
     switch (event_id) {
         case MQTT_EVENT_CONNECTED:
             ESP_LOGI(TAG, "MQTT_EVENT_CONNECTED");
+            /* 新连接: 分片状态复位 + 订阅缓存清空 (clean session 后订阅已丢, 需允许重订) */
+            s_frag_drop = false;
+            sub_cache_reset();
             mqtt_event.type = MQTT_CLIENT_EVENT_CONNECTED;
             xSemaphoreTake(mqtt_state.mutex, portMAX_DELAY);
             mqtt_state.is_connected = true;
@@ -89,6 +153,8 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
 
         case MQTT_EVENT_DISCONNECTED:
             ESP_LOGI(TAG, "MQTT_EVENT_DISCONNECTED");
+            s_frag_drop = false;
+            sub_cache_reset();
             mqtt_event.type = MQTT_CLIENT_EVENT_DISCONNECTED;
             xSemaphoreTake(mqtt_state.mutex, portMAX_DELAY);
             mqtt_state.is_connected = false;
@@ -113,7 +179,21 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
             mqtt_event.published.msg_id = event->msg_id;
             break;
 
-        case MQTT_EVENT_DATA:
+        case MQTT_EVENT_DATA: {
+            /* 文档 §15.2: 载荷被分片 (超过 client buffer 8192) -> 整条丢弃并告警。
+             * 分片拼装易把相邻消息混在一起; 截断 JSON 只会让上层误报 "JSON解析失败"。 */
+            bool is_last_chunk = (event->current_data_offset + event->data_len >= event->total_data_len);
+            if (s_frag_drop || event->current_data_offset != 0 || !is_last_chunk) {
+                if (!s_frag_drop) {
+                    s_frag_drop = true;
+                    ESP_LOGE(TAG, "MQTT 载荷被分片(%d/%d, topic=%.*s) -> 整条丢弃 (buffer 不足?)",
+                             event->data_len, event->total_data_len, event->topic_len, event->topic);
+                }
+                if (is_last_chunk) {
+                    s_frag_drop = false;
+                }
+                return;   /* 不调用上层回调 */
+            }
             /* 每条消息全量打印会刷屏 (SDP/ICE/config 载荷很大), 降为 DEBUG;
              * 业务解析日志由上层 (analysis_mqtt_data / mqtt_signal) 打印 */
             ESP_LOGD(TAG, "MQTT_EVENT_DATA topic=%.*s data=%.*s",
@@ -124,6 +204,7 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
             mqtt_event.data_received.data = (const uint8_t *)event->data;
             mqtt_event.data_received.length = event->data_len;
             break;
+        }
 
         case MQTT_EVENT_ERROR:
             ESP_LOGE(TAG, "MQTT_EVENT_ERROR");
@@ -384,6 +465,12 @@ int mqtt_client_subscribe(const char *topic, int qos) {
         return -1;
     }
 
+    /* 重叠订阅幂等化 (文档 §14.1①): 同一连接内重复订阅直接跳过 */
+    if (sub_cache_check_and_add(topic)) {
+        ESP_LOGI(TAG, "Skip duplicate subscribe (same session): %s", topic);
+        return 0;
+    }
+
     int msg_id = esp_mqtt_client_subscribe(mqtt_state.client, topic, qos);
 
     if (msg_id < 0) {
@@ -416,6 +503,7 @@ int mqtt_client_unsubscribe(const char *topic) {
     if (msg_id < 0) {
         ESP_LOGE(TAG, "Failed to unsubscribe from topic: %s", topic);
     } else {
+        sub_cache_remove(topic);
         ESP_LOGI(TAG, "Unsubscribed from topic: %s, msg_id=%d", topic, msg_id);
     }
 
@@ -435,11 +523,50 @@ bool mqtt_client_is_connected(void) {
 
 /* ==================== 异步发布队列 ==================== */
 
+/* 半开连接健康检查 (对齐 p4cam §4.23):
+ * NAT 超时/漫游/路由器回收会让 TCP 变成「半开」——esp-mqtt 自己的重连退避可能
+ * 很久才动作, 期间设备收不到任何下行 (join/bye/指令全丢)。这里每 10s 检查一次,
+ * 连续 10s 未连接就主动 esp_mqtt_client_reconnect(), 不受库内退避影响;
+ * 15s 内最多触发一次, 避免与库自身的重连叠成风暴。 */
+static void mqtt_health_tick(void)
+{
+    static int s_idle_ticks = 0;
+    static int64_t s_last_reconnect_ms = 0;
+    if (mqtt_state.mutex == NULL) {
+        return;
+    }
+    xSemaphoreTake(mqtt_state.mutex, portMAX_DELAY);
+    bool connected = mqtt_state.is_connected;
+    esp_mqtt_client_handle_t client = mqtt_state.client;
+    xSemaphoreGive(mqtt_state.mutex);
+
+    if (connected) {
+        s_idle_ticks = 0;
+        return;
+    }
+    if (client == NULL) {
+        return;
+    }
+    if (++s_idle_ticks < 10) {   /* 1s x10 = 10s 仍没连上 */
+        return;
+    }
+    s_idle_ticks = 0;
+    int64_t now_ms = esp_timer_get_time() / 1000;
+    if (s_last_reconnect_ms != 0 && now_ms - s_last_reconnect_ms < 15000) {
+        return;
+    }
+    s_last_reconnect_ms = now_ms;
+    ESP_LOGW(TAG, "MQTT 未连接 10s, 主动 reconnect (半开检测)");
+    esp_mqtt_client_reconnect(client);
+}
+
 static void mqtt_publisher_task(void *param) {
     ESP_LOGI(TAG, "MQTT publisher task started");
     while (1) {
         mqtt_pub_item_t *item = NULL;
-        if (xQueueReceive(mqtt_state.pub_queue, &item, portMAX_DELAY) != pdTRUE) {
+        /* 1s 超时: 队列空闲时顺带做 MQTT 健康检查 (每 10s 真正判一次) */
+        if (xQueueReceive(mqtt_state.pub_queue, &item, pdMS_TO_TICKS(1000)) != pdTRUE) {
+            mqtt_health_tick();
             continue;
         }
         if (item == NULL) continue;
@@ -464,7 +591,14 @@ static void mqtt_publisher_task(void *param) {
 }
 
 bool mqtt_client_publish_async(const char *topic, const char *data, int qos, bool retain) {
-    if (!mqtt_state.pub_queue || !topic || !data) return false;
+    if (!mqtt_state.pub_queue || !topic || !data) {
+        /* ⚠️ §5-H.4：原实现静默 return false（连日志都没有）→ 排查困难。
+         * 启动期 MCU 上行已由 main/mcu_link.c 缓存并补发；此处仅告警。 */
+        if (topic && data) {
+            ESP_LOGW(TAG, "publish skip: queue not ready (topic=%s)", topic);
+        }
+        return false;
+    }
 
     size_t data_len = strlen(data);
     if (data_len >= MQTT_PUB_DATA_MAX) {

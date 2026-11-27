@@ -8,12 +8,12 @@
   "idf.customExtraVars": {
     "IDF_TARGET": "esp32p4"
   },
-  "clangd.path": "C:\\Espressif\\tools\\esp-clang\\esp-20.1.1_20250829\\esp-clang\\bin\\clangd.exe",
+  "clangd.path": "/Users/a1/.espressif/tools/esp-clang/esp-20.1.1_20250829/esp-clang/bin/clangd",
   "clangd.arguments": [
     "--background-index",
     "--query-driver=**",
-    "--compile-commands-dir=o:\\Soft\\ESPIDF_Project\\ESP_P4_CAT\\build"
+    "--compile-commands-dir=/Users/a1/dev/Soft/p4_-cam/build"
   ],
-  "idf.portWin": "COM19",
-  "idf.flashType": "UART"
+  "idf.flashType": "UART",
+  "idf.port": "/dev/tty.usbmodem1101"
 }

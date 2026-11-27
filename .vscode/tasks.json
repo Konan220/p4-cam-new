@@ -2,13 +2,64 @@
 	"version": "2.0.0",
 	"tasks": [
 		{
-			"label": "ESP_P4_CAT build",
+			"label": "ESP_P4_CAT build (macOS)",
+			"detail": "build.sh 固定 IDF_PATH 与 build/CMakeCache.txt 所用的 Python 环境",
+			"type": "shell",
+			"command": "/bin/bash",
+			"args": [
+				"${workspaceFolder}/build.sh",
+				"build"
+			],
+			"options": {
+				"cwd": "${workspaceFolder}"
+			},
+			"group": {
+				"kind": "build",
+				"isDefault": true
+			},
+			"problemMatcher": [
+				"$gcc"
+			],
+			"runOptions": {
+				"instanceLimit": 1
+			},
+			"presentation": {
+				"reveal": "always",
+				"panel": "dedicated",
+				"clear": true,
+				"showReuseMessage": false
+			}
+		},
+		{
+			"label": "ESP_P4_CAT flash (macOS)",
+			"detail": "使用 settings.json 的 idf.port；idf.py flash 会先增量构建",
+			"type": "shell",
+			"command": "/bin/bash",
+			"args": [
+				"${workspaceFolder}/build.sh",
+				"-p",
+				"${config:idf.port}",
+				"flash"
+			],
+			"options": {
+				"cwd": "${workspaceFolder}"
+			},
+			"problemMatcher": [
+				"$gcc"
+			],
+			"presentation": {
+				"reveal": "always",
+				"panel": "dedicated",
+				"clear": true
+			}
+		},
+		{
+			"label": "ESP_P4_CAT build (Windows)",
 			"type": "shell",
 			"command": "powershell.exe -ExecutionPolicy Bypass -File O:\\Soft\\ESPIDF_Project\\ESP_P4_CAT\\build_esp.ps1",
 			"problemMatcher": [
 				"$gcc"
-			],
-			"group": "build"
+			]
 		}
 	]
 }

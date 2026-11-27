@@ -37,6 +37,12 @@
 #include "esp_capture_sink.h"
 /* B 方案: V4L2 M2M 硬件编码 (esp32p4_rtsp_demo 方式), 替代 esp_capture 内部编码器 */
 #include "v4l2_m2m.h"
+#if CONFIG_RTC_PEER_USE
+/* 自研 rtc_peer (移植自 p4cam): 信令已由 mqtt_signal 路由, 这里只用它的链路状态与
+ * 媒体发送出口; esp_peer 仍会被创建但不再用于媒体 (方便失败时回退)。 */
+#include "rtc_link.h"
+static bool s_rtc_link_up = false;   /* 上一轮的链路状态 (用于进/出会话的边缘触发) */
+#endif
 
 /* 强制引用 udp_hook.c 的强 udp_socket_sendto 覆盖 (WEAK 版在 esp_peer 组件):
  * 归档库按需提取, 无人引用则 udp_hook.o 不进链接, WEAK 版本胜出 -> 平滑发包失效.
@@ -123,6 +129,7 @@ typedef struct {
     uint32_t aud_send_pts;
     uint32_t aud_recv_pts;
     uint32_t vid_send_size;
+    uint32_t vid_get_num;      /* 取帧成功数 (ok=真正 send 成功数, 两者分开统计) */
     uint32_t aud_send_size;
     uint32_t aud_recv_size;
     uint32_t vid_recv_size;
@@ -143,7 +150,152 @@ bool webrtc_tracing = false;
 /* 最近一次取到的视频帧是否为 IDR (Annex B NAL type 5), 供快速出图判断首帧可解码 */
 static bool s_last_sent_idr = false;
 
+/* 首帧延迟诊断 (2026-10-26): 连接成功到第一帧真正交给 esp_peer 的耗时 */
+static int64_t s_conn_us = 0;
+static bool    s_first_frame_logged = false;
+static bool    s_first_idr_logged = false;
 
+/* ---- 发送拥塞诊断 / 弱网自适应 (2026-10-27 建立, 2026-11-10 重启用) ----
+ * esp_video 2.3.0 的 h264 设备运行时不重配编码器, 原 ABR 的 set_bitrate()
+ * 实际只改 s_bitrate_cur, 硬件码率不变 -> “ABR down/probe up”是假日志, 当时已删除。
+ * 2026-11-10 起视频编码可走直连 esp_h264 (CONFIG_ESP_WEBRTC_VIDEO_ENC_DIRECT),
+ * 该路径下 set_bitrate 真正重配码控 -> ABR 恢复启用 (且只在直连路径下编译,
+ * M2M 回滚时不会产生假日志)。udp_tx_enobufs() 与 drop_active 两个计数两种路径都保留。 */
+extern int udp_tx_enobufs(void);
+
+#if CONFIG_ESP_WEBRTC_VIDEO_ENC_DIRECT
+/* ==================== 弱网自适应降码率 (ABR / AIMD) ====================
+ * 移植自 p4cam (已验证实现), 按本项目的 esp_peer 路径裁剪:
+ *   - 压力信号: UDP ENOBUFS 增量 + 有观看者时的编码丢弃帧增量
+ *     (参考工程的 REMB/NACK 来自自研 rtc_peer, esp_peer 1.5.3 取不到, 故去掉);
+ *   - 上限 = 应用层按路径下发的目标码率 (webrtc_app: LAN/WAN 2M, relay 1.75M)。
+ * 典型死亡螺旋: 丢包 -> NACK 重传 -> Wi-Fi TX 队列爆 (enobufs) -> 更多丢包 ->
+ *               帧率归零 -> 会话死掉且永不恢复。ABR 的思路是"出现压力就降档保命,
+ *               恢复后自动爬回", 不依赖 REMB/TWCC。
+ */
+#define ABR_PRESSURE_ENOBUFS 5     /* 5s 窗口 UDP ENOBUFS 增量 >=5 -> 链路被挤压 */
+#define ABR_PRESSURE_DROPS   8     /* 5s 窗口有观看者丢帧增量 >=8 才降档
+                                    * (LAN 瞬时 send_pool 抖动也会丢 3~5 帧, 阈值太低会误降) */
+#define ABR_CLEAN_WINS       3     /* 连续 3 个干净窗口 (15s) 才试探加回
+                                    * (原 6 = 30s, 降档后回升太慢) */
+#define ABR_WARMUP_MS        6000  /* 建连后 6s 暖机: 建连瞬态本来就会撑队列 */
+#define ABR_MIN_BITRATE      (600 * 1024)   /* 硬下限: 1080p25 再低只是糊 */
+#define ABR_ARM_MAX          (3072 * 1024)  /* 武装值封顶, 之后靠干净窗口慢慢探上去 */
+
+static uint32_t s_ab_cur;          /* 当前码率 */
+static uint32_t s_ab_ceiling;      /* 上限 = 应用层目标码率 (0 = 需重新武装) */
+static int      s_ab_clean_wins;   /* 连续干净窗口计数 */
+static int64_t  s_ab_armed_ms;     /* 本次武装时刻 (暖机起点) */
+static uint32_t s_ab_enobufs;      /* 上次采样的 ENOBUFS 累计值 */
+static uint32_t s_ab_drops;        /* 上次采样的丢帧累计值 */
+static int64_t  s_last_vid_send_ms;/* 最近一次真正发出视频帧的时刻 (判"有人在看") */
+
+static uint32_t abr_floor(uint32_t ceiling)
+{
+    /* ⚠️ 下限从 ceiling/2 抬到 ceiling×3/4: 2.5M 的 ceiling 能一路掉到 1.25M,
+     * 那正是马赛克最严重的区间; 抬高后即使进入保护降档也还保住基本细节。 */
+    uint32_t floor = ceiling / 2;
+    if (ceiling >= 1024 * 1024) {
+        floor = ceiling * 3 / 4;
+    }
+    if (floor < ABR_MIN_BITRATE) {
+        floor = ABR_MIN_BITRATE;
+    }
+    if (floor > ceiling) {
+        floor = ceiling;
+    }
+    return floor;
+}
+
+/* 每 5s 调用一次 (与 VID 统计窗口同源) */
+static void abr_step(webrtc_t *rtc, int64_t now_ms)
+{
+    uint32_t ceiling = rtc->pre_setting.video_bitrate;
+    if (ceiling == 0) {
+        return;
+    }
+    uint32_t enobufs = (uint32_t)udp_tx_enobufs();
+    uint32_t drops = v4l2_m2m_get_drop_active();
+    uint32_t enobufs_d = enobufs - s_ab_enobufs;
+    uint32_t drops_d = drops - s_ab_drops;
+    s_ab_enobufs = enobufs;
+    s_ab_drops = drops;
+
+    /* 应用层目标变了 (新连接 / 换了路径档位) -> 重新武装。
+     * ⚠️ 不重新武装的话 s_ab_cur 会残留上一条会话降档后的值, 新会话一受压就从
+     * 旧低值再 ×3/4 -> 出现与当前档位完全不匹配的骤降。 */
+    if (ceiling != s_ab_ceiling) {
+        s_ab_ceiling = ceiling;
+        s_ab_cur = (ceiling > ABR_ARM_MAX) ? ABR_ARM_MAX : ceiling;
+        s_ab_clean_wins = 0;
+        s_ab_armed_ms = now_ms;
+        v4l2_m2m_set_bitrate((int)s_ab_cur);
+        ESP_LOGI(TAG, "ABR armed: ceiling=%ukbps start=%ukbps floor=%ukbps",
+                 (unsigned)(ceiling / 1024), (unsigned)(s_ab_cur / 1024),
+                 (unsigned)(abr_floor(ceiling) / 1024));
+        return;
+    }
+    /* 暖机期不动 (建连瞬态本来就会撑队列) */
+    if (now_ms - s_ab_armed_ms < ABR_WARMUP_MS) {
+        return;
+    }
+    /* 没在真的发帧 (未连接/发送任务空转) -> 不动, 避免控制环空转产生噪声 */
+    if (now_ms - s_last_vid_send_ms > 3000) {
+        return;
+    }
+
+    if (enobufs_d >= ABR_PRESSURE_ENOBUFS || drops_d >= ABR_PRESSURE_DROPS) {
+        /* 快降 ×3/4 */
+        s_ab_clean_wins = 0;
+        uint32_t floor = abr_floor(s_ab_ceiling);
+        if (s_ab_cur > floor) {
+            uint32_t next = s_ab_cur - s_ab_cur / 4;
+            if (next < floor) {
+                next = floor;
+            }
+            s_ab_cur = next;
+            v4l2_m2m_set_bitrate((int)s_ab_cur);
+            ESP_LOGW(TAG, "ABR down -> %ukbps (enobufs+%u drop+%u)",
+                     (unsigned)(s_ab_cur / 1024), (unsigned)enobufs_d, (unsigned)drops_d);
+        }
+    } else if (s_ab_cur < s_ab_ceiling) {
+        /* 慢升 ×5/4 (试探) */
+        if (++s_ab_clean_wins >= ABR_CLEAN_WINS) {
+            s_ab_clean_wins = 0;
+            uint32_t next = s_ab_cur + s_ab_cur / 4;
+            if (next > s_ab_ceiling) {
+                next = s_ab_ceiling;
+            }
+            s_ab_cur = next;
+            v4l2_m2m_set_bitrate((int)s_ab_cur);
+            ESP_LOGI(TAG, "ABR probe up -> %ukbps", (unsigned)(s_ab_cur / 1024));
+        }
+    } else {
+        s_ab_clean_wins = 0;
+    }
+}
+#endif /* CONFIG_ESP_WEBRTC_VIDEO_ENC_DIRECT */
+
+
+
+/* 帧内是否含 IDR NAL (Annex B 起始码后的 NAL type 5)。
+ * ⚠️ 必须扫描整帧所有 NAL, 不能只看首个: 编码器在每个关键帧前都会插 SPS(7)/PPS(8),
+ * 只看首 NAL 会把 "SPS PPS IDR" 误判为非 IDR -> first_sent 永不置位 ->
+ * fast_start 永久停在"每帧 IDR"(参考工程实测: 中继全流 100% 关键帧, 码率全花在
+ * I 帧上, 画面糊且对丢包零容忍)。与 p4cam 的 frame_contains_idr() 完全同构。 */
+static bool frame_contains_idr(const uint8_t *d, int size)
+{
+    for (int i = 0; i + 3 < size; i++) {
+        if (d[i] == 0 && d[i + 1] == 0 && d[i + 2] == 1) {
+            int off = i + 3;
+            if (off < size && (d[off] & 0x1F) == 5) {
+                return true;
+            }
+            i = off - 1;   /* 跳过 NAL 头, 从负载继续找下一个起始码 */
+        }
+    }
+    return false;
+}
 
 static void _media_send(void *ctx)
 {
@@ -179,15 +331,9 @@ static void _media_send(void *ctx)
         int m2m_size = 0;
         uint32_t m2m_pts = 0;
         if (v4l2_m2m_get_frame(&m2m_data, &m2m_size, &m2m_pts) == 0) {
-            /* 检测 H.264 帧是否为 IDR (Annex B: 00 00 01 / 00 00 00 01 后 NAL type 5) */
-            s_last_sent_idr = false;
-            if (m2m_size >= 5 && m2m_data != NULL) {
-                const uint8_t *d = (const uint8_t *)m2m_data;
-                int off = 0;
-                if (d[0] == 0 && d[1] == 0 && d[2] == 1) off = 3;
-                else if (d[0] == 0 && d[1] == 0 && d[2] == 0 && d[3] == 1) off = 4;
-                if (off > 0 && (d[off] & 0x1F) == 5) s_last_sent_idr = true;
-            }
+            rtc->vid_get_num++;   /* 取帧成功 (不代表已发出; ok 只统计 send 成功) */
+            /* 检测 H.264 帧是否为 IDR (Annex B, 扫全帧找 NAL type 5) */
+            bool frame_is_idr = (m2m_data != NULL) ? frame_contains_idr(m2m_data, m2m_size) : false;
             esp_peer_video_frame_t video_send_frame = {
                 .pts = m2m_pts,
                 .data = m2m_data,
@@ -202,33 +348,72 @@ static void _media_send(void *ctx)
                 }
             }
             /* 未连接时不发送 (仅保持编码器运行; on_video_send 仍被调用用于 SPS/PPS 采集).
-             * ⚠️ 连接瞬间 send_video 会阻塞 2.8~5s (esp_peer agent 收尾期) —— 首帧延迟
-             * 由页面宽限期兜底 (连接后 10s 内不判定降级); 不能在设备端延迟首帧
-             * (实测浏览器 1.6s 无数据即判死连接 -> 断开 -> agent 处理残留 STUN 崩溃). */
-            if (should_send && rtc->peer_state == ESP_PEER_STATE_CONNECTED) {
+             * ⚠️ 连接瞬间 send_video 会阻塞 (esp_peer agent 收尾期) —— 首帧延迟
+             * 由页面宽限期兜底; 不能在设备端延迟首帧 (浏览器 1.6s 无数据即判死连接). */
+#if CONFIG_RTC_PEER_USE
+            bool can_send = should_send && rtc_link_connected();
+#else
+            bool can_send = should_send && rtc->pc && rtc->peer_state == ESP_PEER_STATE_CONNECTED;
+#endif
+            if (can_send) {
                 int64_t t0 = esp_timer_get_time();
+#if CONFIG_ESP_WEBRTC_VIDEO_ENC_DIRECT
+                /* ABR 门控用"发送尝试"时刻: 只记成功的话, 拥塞到连续 WOULD_BLOCK 时
+                 * 门控会自锁 (恰好在最需要降档的时侯停摆)。 */
+                s_last_vid_send_ms = esp_timer_get_time() / 1000;
+#endif
+#if CONFIG_RTC_PEER_USE
+                /* rtc_link_send_video: 非阻塞, 会话重建期间直接返回非 0 (丢本帧) */
+                int sret = (rtc_link_send_video((const uint8_t *)video_send_frame.data,
+                                                video_send_frame.size) == 0)
+                           ? ESP_PEER_ERR_NONE : ESP_PEER_ERR_WOULD_BLOCK;
+#else
                 int sret = esp_peer_send_video(rtc->pc, &video_send_frame);
+#endif
                 rtc->vid_send_time_us += (uint64_t)(esp_timer_get_time() - t0);
                 rtc->vid_send_times++;
                 if (sret == ESP_PEER_ERR_WOULD_BLOCK) {
-                    /* send_pool 满 (网络发送 < 编码速度, 积压): 官方注释要求 sleep 后重试.
-                     * 等 5ms 重试一次, 仍满则丢帧计数 (此前代码忽略返回值直接丢帧!). */
+#if CONFIG_RTC_PEER_USE
+                    /* rtc_peer: 发送出口本身已是非阻塞 (会话重建/拥塞时丢本帧),
+                     * 不在这里 sleep 重试, 只记丢帧。 */
                     rtc->vid_send_block++;
-                    media_lib_thread_sleep(5);
+                    rtc->vid_send_fail++;
+#else
+                    /* send_pool 满 (网络发送 < 编码速度, 积压): 官方注释要求 sleep 后重试.
+                     * 仍满则丢帧计数 (此前代码忽略返回值直接丢帧!).
+                     * ⚠️ 2026-10-26: 原为 5ms, 但 media_lib_thread_sleep 内部是
+                     * vTaskDelay(ms/portTICK_PERIOD_MS), tick=100Hz -> 5/10=0 -> 根本不睡,
+                     * 池满时退化成忙等重试风暴 (把送帧线程 CPU 打满还让 ENOBUFS 更糟).
+                     * 改成 10ms (1 tick) 才是真实睡眠. */
+                    rtc->vid_send_block++;   /* 按"帧"计一次, 重试失败不再重复计 block */
+                    media_lib_thread_sleep(10);
                     sret = esp_peer_send_video(rtc->pc, &video_send_frame);
-                    if (sret == ESP_PEER_ERR_WOULD_BLOCK) {
-                        rtc->vid_send_block++;
-                    } else if (sret != ESP_PEER_ERR_NONE) {
+                    if (sret != ESP_PEER_ERR_NONE) {
                         rtc->vid_send_fail++;
                     }
+#endif
                 } else if (sret != ESP_PEER_ERR_NONE) {
                     rtc->vid_send_fail++;
+                }
+                if (sret == ESP_PEER_ERR_NONE) {
+                    rtc->vid_send_num++;
+                    rtc->vid_send_size += m2m_size;
+                    s_last_sent_idr = frame_is_idr;
+                    if (!s_first_frame_logged) {
+                        s_first_frame_logged = true;
+                        ESP_LOGI(TAG, "first frame sent after connect: %lldms size=%d idr=%d send=%lldus",
+                                 (long long)((esp_timer_get_time() - s_conn_us) / 1000), m2m_size,
+                                 (int)frame_is_idr, (long long)(esp_timer_get_time() - t0));
+                    }
+                    if (frame_is_idr && !s_first_idr_logged) {
+                        s_first_idr_logged = true;
+                        ESP_LOGI(TAG, "first IDR sent after connect: %lldms size=%d",
+                                 (long long)((esp_timer_get_time() - s_conn_us) / 1000), m2m_size);
+                    }
                 }
             }
             v4l2_m2m_put_frame();
             rtc->vid_send_pts = m2m_pts;
-            rtc->vid_send_num++;
-            rtc->vid_send_size += m2m_size;
             if (webrtc_tracing) {
                 printf("V\n");
             }
@@ -240,23 +425,75 @@ void media_send_task(void *arg)
 {
     webrtc_t *rtc = (webrtc_t *)arg;
     ESP_LOGI(TAG, "media_send_task enter send_going=%d", rtc->send_going);
-    uint32_t win_num = 0, win_size = 0, win_block = 0, win_fail = 0;
+    uint32_t win_num = 0, win_size = 0, win_block = 0, win_fail = 0, win_get = 0;
     uint64_t win_send_time = 0;
     uint32_t win_send_times = 0;
     uint32_t win_start = esp_log_timestamp();
+    /* 30s 统计 (2026-10-20 修复文档): 汇总 6 个 5s 窗口 + ENOBUFS 增量 */
+    uint32_t win30_start = win_start;
+    uint32_t win30_num = 0, win30_block = 0, win30_fail = 0, win30_enobufs = 0, win30_get = 0;
+    uint32_t win30_size = 0;
+    uint64_t win30_send_time = 0;
+    uint32_t win30_send_times = 0;
+    uint32_t win30_last_enobufs = (uint32_t)udp_tx_enobufs();
     uint32_t loop_cnt = 0;
     bool first_sent = false;
+    bool frames_seen = false;   /* 已有帧完成取帧+发送尝试 (首帧阻塞期结束后置位) */
+    uint32_t task_start_ms = win_start;
     while (rtc->send_going) {
         loop_cnt++;
         if (loop_cnt <= 5 || (loop_cnt % 200) == 0) {
             /* 心跳计数 (约2s一条), 降为 DEBUG 避免刷屏 */
             ESP_LOGD(TAG, "send loop #%u", (unsigned)loop_cnt);
         }
+#if CONFIG_RTC_PEER_USE
+        /* 自研 rtc_peer: esp_peer 不会进入 CONNECTED, 观看者门控/首帧 IDR 由
+         * rtc_link 的链路状态边缘触发 —— 与 esp_peer 路径的 set_active/fast_start
+         * 语义保持一致 (清积压帧 + 请求新会话 IDR)。 */
+        {
+            bool up = rtc_link_connected();
+            if (up != s_rtc_link_up) {
+                s_rtc_link_up = up;
+                s_conn_us = esp_timer_get_time();
+                s_first_frame_logged = false;
+                s_first_idr_logged = false;
+                if (up) {
+                    ESP_LOGI(TAG, "[RTC] link up: active + fast_start (IDR)");
+                    v4l2_m2m_set_active(true);
+                    v4l2_m2m_fast_start(true);
+                    /* 按实际路径下发码率档位 (弱符号: 由 webrtc_app 实现) */
+                    extern void webrtc_app_on_rtc_link_up(void) __attribute__((weak));
+                    if (webrtc_app_on_rtc_link_up != NULL) {
+                        webrtc_app_on_rtc_link_up();
+                    }
+                } else {
+                    ESP_LOGI(TAG, "[RTC] link down: encoder idle");
+                    v4l2_m2m_set_active(false);
+                }
+            }
+        }
+#endif
         _media_send(arg);
         /* 首个 IDR 成功发送后恢复编码器常规 GOP/QP (首帧可解码才关快速出图) */
         if (!first_sent && rtc->vid_send_num > 0 && rtc->vid_send_fail == 0 && s_last_sent_idr) {
             first_sent = true;
             v4l2_m2m_fast_start(false);
+        }
+        if (rtc->vid_send_num > 0) {
+            if (!frames_seen) {
+                /* 计时基准从"本会话首帧"起算: pc_send 任务常驻, 任务启动时刻可能是开机,
+                 * 用它会退化成"开机 10s 后立即判决", 把 fast_start 窗口吃掉。 */
+                frames_seen = true;
+                task_start_ms = esp_log_timestamp();
+            }
+        }
+        /* 兜底 (移植自 p4cam): IDR 判定再出意外时, 帧开始流动后最迟 10s 强退 fast_start,
+         * 避免长时间停留在"每帧 IDR"(码率全花在 I 帧上, 画面糊且对丢包零容忍)。
+         * 要求已取过帧: 首帧 send 阻塞窗口内不抢关, 保住"首帧必 IDR"。 */
+        if (!first_sent && frames_seen && esp_log_timestamp() - task_start_ms > 10000) {
+            first_sent = true;
+            v4l2_m2m_fast_start(false);
+            ESP_LOGW(TAG, "fast_start timeout (no confirmed IDR), force normal GOP");
         }
         /* 帧由 v4l2_m2m 内部喂帧任务按摄像头节奏提供, 发送端只负责取帧+发送.
          * ⚠️ 固定 10ms 节拍: "立即发送"实测连接瞬间 send 阻塞 2.8s (agent 收尾期
@@ -281,12 +518,14 @@ void media_send_task(void *arg)
         media_lib_thread_sleep(10);
         /* 5s 窗口统计: 实测编码/发送 fps, 帧大小, send_pool 满丢帧数 */
         win_num += rtc->vid_send_num;
+        win_get += rtc->vid_get_num;
         win_size += rtc->vid_send_size;
         win_block += rtc->vid_send_block;
         win_fail += rtc->vid_send_fail;
         win_send_time += rtc->vid_send_time_us;
         win_send_times += rtc->vid_send_times;
         rtc->vid_send_num = 0;
+        rtc->vid_get_num = 0;
         rtc->vid_send_size = 0;
         rtc->vid_send_block = 0;
         rtc->vid_send_fail = 0;
@@ -295,13 +534,70 @@ void media_send_task(void *arg)
         uint32_t now = esp_log_timestamp();
         if (now - win_start >= 5000) {
             uint32_t dt = now - win_start;
+            /* 弱网自适应降码率 (AIMD): 与统计窗口同源, 每 5s 判决一次
+             * ⚠️ 时钟用 esp_timer_get_time()/1000 (64bit), 不用 esp_log_timestamp()
+             *    (32bit, 49.7 天回绕 -> 暖机/门控对比会恒真或恒假) */
+#if CONFIG_ESP_WEBRTC_VIDEO_ENC_DIRECT
+            abr_step(rtc, esp_timer_get_time() / 1000);
+            ESP_LOGD(TAG, "ABR cur=%uk ceiling=%uk wins=%d", (unsigned)(s_ab_cur / 1024),
+                     (unsigned)(s_ab_ceiling / 1024), s_ab_clean_wins);
+#endif
+            /* 30s 汇总: ENOBUFS 增量 + 帧数/丢帧 (供 ABR/现场定位) */
+            {
+                uint32_t en_now = (uint32_t)udp_tx_enobufs();
+                win30_enobufs += en_now - win30_last_enobufs;
+                win30_last_enobufs = en_now;
+                win30_num += win_num;
+                win30_get += win_get;
+                win30_block += win_block;
+                win30_fail += win_fail;
+                win30_size += win_size;
+                win30_send_time += win_send_time;
+                win30_send_times += win_send_times;
+                if (now - win30_start >= 30000) {
+                    uint32_t dt30 = now - win30_start;
+                    /* snd 只在真有 send_video 调用时才有意义: 该窗口 peer 非 CONNECTED
+                     * 时 win30_send_times==0, 若按三元兜底打 0.0 会被误读成"发送极快",
+                     * 实际是"一帧都没发". 这里明确打 n/a. */
+                    char snd_buf[24];
+                    if (win30_send_times) {
+                        snprintf(snd_buf, sizeof(snd_buf), "%.0fus/f",
+                                 (double)win30_send_time / (double)win30_send_times);
+                    } else {
+                        snprintf(snd_buf, sizeof(snd_buf), "n/a");
+                    }
+                    ESP_LOGI(TAG, "VID 30s: get=%u ok=%u (%.1ffps) block=%u fail=%u enobufs=%u "
+                                  "snd=%s size=%uB/f rc_budget=%dk",
+                             (unsigned)win30_get,
+                             (unsigned)win30_num,
+                             (float)win30_num * 1000.0f / (float)dt30,
+                             (unsigned)win30_block, (unsigned)win30_fail,
+                             (unsigned)win30_enobufs, snd_buf,
+                             win30_num ? win30_size / win30_num : 0,
+                             v4l2_m2m_get_bitrate() / 1024);
+#if CONFIG_ESP_WEBRTC_VIDEO_ENC_DIRECT
+                    /* ABR 状态必须是 LOGI: release 固件 CONFIG_LOG_MAXIMUM_LEVEL=3,
+                     * LOGD 会被编译期裁掉, 现场就无法判断控制环到底在不在跑。 */
+                    ESP_LOGI(TAG, "ABR 30s: cur=%uk ceiling=%uk floor=%uk wins=%d gated=%d",
+                             (unsigned)(s_ab_cur / 1024), (unsigned)(s_ab_ceiling / 1024),
+                             (unsigned)(abr_floor(s_ab_ceiling) / 1024), s_ab_clean_wins,
+                             (esp_timer_get_time() / 1000 - s_last_vid_send_ms) > 3000);
+#endif
+                    win30_start = now;
+                    win30_num = win30_block = win30_fail = win30_enobufs = win30_get = 0;
+                    win30_size = 0;
+                    win30_send_time = 0;
+                    win30_send_times = 0;
+                }
+            }
             /* 5s 统计降为 DEBUG (正常观看无需刷屏) */
-            ESP_LOGD(TAG, "VID fps=%.1f num=%u size=%uB avg=%uB block=%u fail=%u snd=%.0fus/n",
-                     (float)win_num * 1000.0f / (float)dt, win_num, win_size,
+            ESP_LOGD(TAG, "VID fps=%.1f get=%u sent=%u size=%uB avg=%uB block=%u fail=%u snd=%.0fus/n rc_budget=%d",
+                     (float)win_num * 1000.0f / (float)dt, win_get, win_num, win_size,
                      win_num ? win_size / win_num : 0, win_block, win_fail,
-                     win_send_times ? (double)win_send_time / (double)win_send_times : 0.0);
+                     win_send_times ? (double)win_send_time / (double)win_send_times : 0.0,
+                     v4l2_m2m_get_bitrate());
             win_start = now;
-            win_num = win_size = win_block = win_fail = 0;
+            win_num = win_get = win_size = win_block = win_fail = 0;
             win_send_time = 0;
             win_send_times = 0;
         }
@@ -366,10 +662,16 @@ static int pc_on_state(esp_peer_state_t state, void *ctx)
 {
     webrtc_t *rtc = (webrtc_t *)ctx;
     ESP_LOGI(TAG, "PeerConnectionState: %d", state);
-    if (state != ESP_PEER_STATE_DATA_CHANNEL_OPENED &&
-        state != ESP_PEER_STATE_DATA_CHANNEL_CLOSED &&
-        state != ESP_PEER_STATE_DATA_CHANNEL_CONNECTED &&
-        state != ESP_PEER_STATE_DATA_CHANNEL_DISCONNECTED) {
+    /* 只把 0~8（连接生命周期）写进 peer_state（2026-10-16 修复, 文档 §12.1⑥）:
+     * 9~16 是媒体/动作事件, 写入会覆盖 CONNECTED(7) -> 发帧闸门永久关闭;
+        s_first_idr_logged = false;
+     * VIDEO_PLI_RECEIVED(17) 更甚（浏览器每 200ms 请求一次关键帧）-> 状态被钉死 -> 死锁。 */
+    if (state == ESP_PEER_STATE_CONNECTED) {
+        /* 先记录时刻再放开 peer_state, 避免 pc_send 抢在赋值前发送首帧 */
+        s_conn_us = esp_timer_get_time();
+        s_first_frame_logged = false;
+    }
+    if ((int)state >= 0 && (int)state <= 8) {
         rtc->peer_state = state;
     }
     if (state == ESP_PEER_STATE_CANDIDATE_GATHERING) {
@@ -837,7 +1139,8 @@ static int signal_new_msg(esp_peer_signaling_msg_t *msg, void *ctx)
     if (msg->type == ESP_PEER_SIGNALING_MSG_BYE) {
         ESP_LOGI(TAG, "Received BYE");
         int ret = ESP_PEER_ERR_NONE;
-        if (rtc->running) {
+        /* 判空保护 (文档 §13.5): bye_task/reconnect_task 可能已把 pc/wait_event 置空。 */
+        if (rtc->running && rtc->pc && rtc->wait_event) {
             // Wait for main loop paused
             if (rtc->pause == false) {
                 rtc->pause = true;
@@ -849,11 +1152,14 @@ static int signal_new_msg(esp_peer_signaling_msg_t *msg, void *ctx)
             if (rtc->rtc_cfg.peer_cfg.no_auto_reconnect == false) {
                 // Reconnect
                 ret = esp_peer_new_connection(rtc->pc);
-                if (rtc->pause) {
-                    // resume main loop
-                    rtc->pause = false;
-                    SET_WAIT_BITS(PC_RESUME_BIT);
-                }
+            }
+            /* 恢复主循环必须无条件执行（2026-10-16 修复, 文档 §12.1⑮）: 本工程
+             * no_auto_reconnect=true, 原实现只在 !no_auto_reconnect 分支里恢复 ->
+             * BYE 后 pc_task 永久卡在 WAIT_FOR_BITS(PC_RESUME_BIT) 会话彻底停摆
+             * （浏览器关闭/刷新经 MQTT LWT 发 bye, 随时踩到）。 */
+            if (rtc->pause) {
+                rtc->pause = false;
+                SET_WAIT_BITS(PC_RESUME_BIT);
             }
         }
         return ret;
@@ -1034,6 +1340,25 @@ int esp_webrtc_set_audio_bitrate(esp_webrtc_handle_t rtc_handle, uint32_t bitrat
     return pc_apply_capture_pre_setting(rtc, WEBRTC_PRE_SETTING_MASK_AUDIO_BITRATE);
 }
 
+int esp_webrtc_set_ice_servers(esp_webrtc_handle_t rtc_handle,
+                               esp_peer_ice_server_cfg_t *servers, int num)
+{
+    if (rtc_handle == NULL || servers == NULL || num <= 0) {
+        return ESP_PEER_ERR_INVALID_ARG;
+    }
+    webrtc_t *rtc = (webrtc_t *)rtc_handle;
+    if (rtc->pc != NULL) {
+        /* PC 存活时换 server_lists 会与 agent gather 并发 -> 必须先在信令层 disable */
+        return ESP_PEER_ERR_WRONG_STATE;
+    }
+    free_server_cfg(rtc);
+    return malloc_server_cfg(rtc, servers, num);
+}
+
+/* 注意 (2026-10-27): esp_video 2.3.0 的 h264 设备在 STREAMON 后不会重配编码器,
+ * VIDIOC_S_CTRL(M2M_BITRATE) 只更新驱动内 s_bitrate_cur, 硬件码率不变。
+ * 因此本接口运行期实际是 no-op; 码率必须在 v4l2_m2m_init (STREAMON 前) 写入。
+ * 保留 API 仅为兼容, 应用层不应依赖其生效。 */
 int esp_webrtc_set_video_bitrate(esp_webrtc_handle_t rtc_handle, uint32_t bitrate)
 {
     if (rtc_handle == NULL) {
@@ -1042,6 +1367,11 @@ int esp_webrtc_set_video_bitrate(esp_webrtc_handle_t rtc_handle, uint32_t bitrat
     webrtc_t *rtc = (webrtc_t *)rtc_handle;
     rtc->pre_setting.video_bitrate = bitrate;
     rtc->pre_setting.preset_mask |= WEBRTC_PRE_SETTING_MASK_VIDEO_BITRATE;
+#if CONFIG_ESP_WEBRTC_VIDEO_ENC_DIRECT
+    /* 新会话/新路径档位下发 -> 让 ABR 在下一个 5s 窗口重新武装 (清零上限即可),
+     * 否则会残留上一条会话降档后的低码率。 */
+    s_ab_ceiling = 0;
+#endif
     return pc_apply_capture_pre_setting(rtc, WEBRTC_PRE_SETTING_MASK_VIDEO_BITRATE);
 }
 
@@ -1152,6 +1482,10 @@ int esp_webrtc_query(esp_webrtc_handle_t handle)
     rtc->aud_send_num = 0;
     rtc->aud_send_size = 0;
     rtc->vid_send_size = 0;
+    /* 2026-10-26: 耗时计数器必须与 num 一起清零, 否则 query 之后
+     * "snd=总耗时/窗口帧数" 的分母与分子不同源, 打印出的单帧发送耗时失真 */
+    rtc->vid_send_time_us = 0;
+    rtc->vid_send_times = 0;
     rtc->aud_recv_num = 0;
     rtc->aud_recv_size = 0;
     rtc->vid_recv_num = 0;

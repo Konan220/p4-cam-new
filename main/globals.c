@@ -25,10 +25,18 @@ void wifi_status_query_task(void *param) {
     while (true) {
         vTaskDelay(15000 / portTICK_PERIOD_MS);
         wifi_ap_record_t ap_info;
-        if (esp_wifi_sta_get_ap_info(&ap_info) != ESP_OK) {
+        /* ⚠️ 必须同时判断"已关联"和"已拿 IP"：
+         * esp_wifi_sta_get_ap_info() 在关联成功但 DHCP 失败时仍返回 ESP_OK，
+         * 只看它会认为网络正常（2026-10-25 实测设备卡在"已关联无 IP"永不恢复）。 */
+        bool associated = (esp_wifi_sta_get_ap_info(&ap_info) == ESP_OK);
+        bool has_ip = wifi_has_ip();
+        if (!associated || !has_ip) {
             fail_count++;
-            if (fail_count >= 3) {  // 连续 3 次（3 分钟）才判定为断开
-                ESP_LOGW("WIFI_STATUS", "WiFi断开，尝试重连...");
+            if (fail_count >= 3) {  // 连续 3 次（45s）才判定异常，避免 DHCP 慢时误重连
+                ESP_LOGW("WIFI_STATUS", "WiFi异常(%s)，尝试重连...",
+                         associated ? "已关联但无IP" : "关联丢失");
+                esp_wifi_disconnect();
+                vTaskDelay(200 / portTICK_PERIOD_MS);  // 等 disconnect 完成再发起连接
                 esp_wifi_connect();
                 fail_count = 0;
             }

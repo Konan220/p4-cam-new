@@ -1,0 +1,290 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>P4 观看端对照测试（WebRTC）</title>
+<style>
+  :root {
+    --bg: #0b1220; --card: #141d30; --border: #26334a; --text: #e2e8f0; --sub: #8aa0b8;
+    --accent: #2f9dff; --green: #34d399; --red: #f87171; --yellow: #fbbf24; --input-bg: #0b1220;
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text);
+         display: flex; flex-direction: column; align-items: center; min-height: 100vh; padding: 28px 16px 40px; }
+  h1 { font-size: 22px; margin-bottom: 6px; color: var(--accent); letter-spacing: .5px; font-weight: 700; }
+  .subtitle { font-size: 12px; color: var(--sub); margin-bottom: 22px; text-align: center; line-height: 1.7; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 16px; padding: 20px 22px;
+          width: 100%; max-width: 780px; margin-bottom: 18px; box-shadow: 0 10px 30px rgba(0,0,0,.35); }
+  .field { margin-bottom: 14px; }
+  .field > label { display: block; font-size: 12px; margin-bottom: 6px; color: var(--sub); font-weight: 600; letter-spacing: .4px; }
+  input[type=text] { width: 100%; padding: 11px 13px; border-radius: 10px; border: 1px solid var(--border);
+          background: var(--input-bg); color: var(--text); font-size: 13px; outline: none; transition: border-color .15s; }
+  input[type=text]:focus { border-color: var(--accent); }
+  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .btn { padding: 10px 22px; border: none; border-radius: 10px; font-size: 14px; font-weight: 600; cursor: pointer;
+         background: var(--accent); color: #fff; transition: opacity .15s, transform .06s; }
+  .btn:hover:not(:disabled) { opacity: .88; }
+  .btn:active:not(:disabled) { transform: scale(.97); }
+  .btn:disabled { background: #334155; cursor: not-allowed; opacity: .55; }
+  .btn.watch { background: #16a34a; font-size: 15px; padding: 12px 30px; }
+  .btn.stop { background: #b91c1c; }
+  .btn.shot { background: #7c3aed; }
+  .btn.ghost { background: #1f2c44; }
+  .status { font-size: 13px; margin-top: 10px; color: var(--sub); min-height: 18px; }
+  .status.ok { color: var(--green); } .status.err { color: var(--red); } .status.warn { color: var(--yellow); }
+  .hint { font-size: 12px; color: #5b7089; margin-top: 8px; line-height: 1.7; }
+  #video { width: 100%; border-radius: 12px; background: #000; aspect-ratio: 16/9; border: 1px solid var(--border); }
+  #logPanel { background: var(--input-bg); border: 1px solid var(--border); border-radius: 10px;
+              padding: 12px; font-size: 12px; font-family: 'Cascadia Code', Consolas, monospace;
+              color: #7dd3fc; line-height: 1.7; white-space: pre-wrap; word-break: break-all;
+              max-height: 240px; min-height: 60px; overflow-y: auto; }
+  #logPanel .t { color: #64748b; }
+  #logPanel .ok { color: var(--green); } #logPanel .err { color: var(--red); } #logPanel .warn { color: var(--yellow); }
+  .badge { display: inline-block; padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; }
+  .badge.off { background: #334155; } .badge.on { background: rgba(52,211,153,.2); color: var(--green); }
+</style>
+</head>
+<body>
+  <h1>P4 观看端对照测试</h1>
+  <div class="subtitle">
+    本页作为<b>真实观看端</b>（WebRTC 连接设备视频流），用于对照验证抓拍门控：<br>
+    观看中触发拍照 → 设备应<b>丢弃</b>（无抓拍）；断开观看后触发 → <b>连拍 3 张</b>并上传 COS
+  </div>
+
+  <div class="card">
+    <div class="field">
+      <label>设备号（device_no）</label>
+      <input type="text" id="devNo" value="DDY_3CDC7593AB5E" spellcheck="false">
+    </div>
+    <div class="field">
+      <label>MQTT WebSocket 地址</label>
+      <input type="text" id="wsUrl" value="ws://1.15.105.86:8083/mqtt" spellcheck="false">
+    </div>
+    <div class="row">
+      <button class="btn" id="btnConnect">连接 MQTT</button>
+      <button class="btn watch" id="btnWatch" disabled>👁 开始观看</button>
+      <button class="btn stop" id="btnStop" disabled>⏹ 断开观看</button>
+      <button class="btn shot" id="btnShot" disabled>📷 触发拍照</button>
+    </div>
+    <div class="status" id="status">未连接</div>
+  </div>
+
+  <div class="card">
+    <div class="row" style="margin-bottom:10px">
+      <span class="badge off" id="pcState">PC: 未建立</span>
+      <span class="badge off" id="viewerState">观看者: 无</span>
+      <span class="status" id="videoInfo" style="margin:0"></span>
+    </div>
+    <video id="video" autoplay muted playsinline></video>
+    <div class="hint">
+      信令: join/answer/candidate/bye 走 <code>device/{no}/cmd</code>；offer/candidate/bye 收自
+      <code>device/{no}/event</code>；ICE 服务器 stun/turn 1.15.105.86:3478
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="status" style="margin:0 0 8px">日志</div>
+    <div id="logPanel"></div>
+  </div>
+
+<script src="mqtt.min.js"></script>
+<script>
+/* 兜底: 本地 mqtt.min.js 缺失时回退到 CDN（CDN 常被墙, 优先本地） */
+if (typeof mqtt === 'undefined') {
+  document.write('<script src="https://unpkg.com/mqtt/dist/mqtt.min.js"><\/script>');
+}
+</script>
+<script>
+'use strict';
+const $ = (id) => document.getElementById(id);
+
+const ICE_SERVERS = [
+  { urls: 'stun:1.15.105.86:3478' },
+  { urls: 'turn:1.15.105.86:3478', username: 'admin', credential: '123456' },
+];
+
+let mqttClient = null;
+let pc = null;
+let pendingCandidates = [];
+let watching = false;
+
+function log(msg, cls) {
+  const ts = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+  const line = document.createElement('div');
+  line.innerHTML = `<span class="t">[${ts}]</span> <span class="${cls || ''}">${escapeHtml(msg)}</span>`;
+  $('logPanel').appendChild(line);
+  $('logPanel').scrollTop = $('logPanel').scrollHeight;
+}
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+function setStatus(text, cls) { $('status').textContent = text; $('status').className = 'status ' + (cls || ''); }
+function dev() { return $('devNo').value.trim(); }
+function cmdTopic() { return `device/${dev()}/cmd`; }
+function evtTopic() { return `device/${dev()}/event`; }
+
+function publish(obj) {
+  mqttClient.publish(cmdTopic(), JSON.stringify(obj), { qos: 1 });
+}
+
+/* ==================== MQTT ==================== */
+$('btnConnect').onclick = () => {
+  const ws = $('wsUrl').value.trim();
+  if (mqttClient) { try { mqttClient.end(true); } catch (e) {} mqttClient = null; }
+  log(`连接 MQTT: ${ws}`);
+  mqttClient = mqtt.connect(ws, {
+    clientId: 'viewer_' + Math.random().toString(16).slice(2, 10),
+    clean: true, connectTimeout: 8000, reconnectPeriod: 0,
+  });
+  mqttClient.on('connect', () => {
+    log('MQTT 已连接', 'ok');
+    mqttClient.subscribe(evtTopic(), { qos: 1 });
+    setStatus(`MQTT 已连接, 订阅 ${evtTopic()}`, 'ok');
+    $('btnConnect').disabled = true;
+    $('btnWatch').disabled = false;
+    $('btnShot').disabled = false;
+  });
+  mqttClient.on('message', (t, payload) => onSignal(t, payload));
+  mqttClient.on('error', (e) => { log('MQTT 错误: ' + e.message, 'err'); setStatus('MQTT 错误: ' + e.message, 'err'); });
+  mqttClient.on('close', () => { log('MQTT 连接关闭', 'warn'); });
+};
+
+/* ==================== 信令处理（设备 → 端） ==================== */
+async function onSignal(topic, payload) {
+  let msg;
+  try { msg = JSON.parse(payload.toString()); } catch (e) { return; }
+  if (!msg || !msg.type) return;
+
+  if (msg.type === 'candidate') {
+    log('← candidate');
+    try {
+      const c = { candidate: msg.candidate, sdpMid: '0', sdpMLineIndex: 0 };
+      if (pc && pc.remoteDescription) await pc.addIceCandidate(c);
+      else pendingCandidates.push(c);
+    } catch (e) { log('addIceCandidate 失败: ' + e.message, 'err'); }
+    return;
+  }
+
+  if (msg.type === 'offer') {
+    log('← offer (长度 ' + (msg.sdp || '').length + ')', 'ok');
+    if (!pc) return;
+    try {
+      await pc.setRemoteDescription({ type: 'offer', sdp: msg.sdp });
+      for (const c of pendingCandidates) { try { await pc.addIceCandidate(c); } catch (e) {} }
+      pendingCandidates = [];
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      publish({ type: 'answer', sdp: pc.localDescription.sdp });
+      log(`→ answer (长度 ${pc.localDescription.sdp.length})`, 'ok');
+    } catch (e) { log('处理 offer 失败: ' + e.message, 'err'); }
+    return;
+  }
+
+  if (msg.type === 'bye') {
+    log('← bye (设备要求断开)');
+    teardownPC(false);
+    updateViewerBadge(false);
+    return;
+  }
+}
+
+/* ==================== WebRTC ==================== */
+function updateViewerBadge(on) {
+  const el = $('viewerState');
+  el.textContent = '观看者: ' + (on ? '有（设备应丢弃抓拍）' : '无（设备可抓拍）');
+  el.className = 'badge ' + (on ? 'on' : 'off');
+}
+function updatePcState(text, ok) {
+  const el = $('pcState');
+  el.textContent = 'PC: ' + text;
+  el.className = 'badge ' + (ok ? 'on' : 'off');
+}
+
+function teardownPC(sendBye) {
+  if (sendBye && mqttClient && mqttClient.connected) {
+    try { publish({ type: 'bye' }); log('→ bye'); } catch (e) {}
+  }
+  if (pc) {
+    try { pc.close(); } catch (e) {}
+    pc = null;
+  }
+  pendingCandidates = [];
+  $('video').srcObject = null;
+  watching = false;
+  updateViewerBadge(false);
+  updatePcState('未建立', false);
+  $('btnWatch').disabled = false;
+  $('btnStop').disabled = true;
+}
+
+$('btnWatch').onclick = () => {
+  if (!mqttClient || !mqttClient.connected) { setStatus('请先连接 MQTT', 'err'); return; }
+  teardownPC(false);
+  pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+  $('video').srcObject = null;
+
+  pc.addTransceiver('video', { direction: 'recvonly' });
+  pc.addTransceiver('audio', { direction: 'recvonly' });
+
+  pc.ontrack = (e) => {
+    log('← 收到媒体轨: ' + e.track.kind, 'ok');
+    if (e.streams && e.streams[0]) $('video').srcObject = e.streams[0];
+    else $('video').srcObject = new MediaStream([e.track]);
+    updateViewerBadge(true);
+  };
+  pc.onicecandidate = (e) => {
+    if (e.candidate) publish({ type: 'candidate', candidate: e.candidate.candidate });
+  };
+  pc.onicecandidateerror = (e) => log(`ICE 候选错误 ${e.errorCode} ${e.url || ''}`, 'warn');
+  pc.onconnectionstatechange = () => {
+    log('PC 状态: ' + pc.connectionState);
+    updatePcState(pc.connectionState, pc.connectionState === 'connected');
+    if (pc.connectionState === 'connected') {
+      updateViewerBadge(true);
+      setStatus('观看中（设备端应看到 PeerConnectionState CONNECTED → 抓拍被丢弃）', 'ok');
+    } else if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
+      updateViewerBadge(false);
+      setStatus('连接断开', 'warn');
+    }
+  };
+  pc.oniceconnectionstatechange = () => log('ICE 状态: ' + pc.iceConnectionState);
+
+  log('→ join (建立观看连接)');
+  publish({ type: 'join', room: dev(), name: 'viewer_test' });
+  watching = true;
+  $('btnWatch').disabled = true;
+  $('btnStop').disabled = false;
+  setStatus('等待设备 offer ...', 'warn');
+};
+
+$('btnStop').onclick = () => {
+  log('→ 断开观看 (bye + pc.close)');
+  teardownPC(true);
+  setStatus('已断开观看（设备端应看到 PeerConnectionState DISCONNECTED → 可正常抓拍）', 'warn');
+};
+
+/* ==================== 触发拍照（对照观察设备日志） ==================== */
+$('btnShot').onclick = () => {
+  if (!mqttClient || !mqttClient.connected) { setStatus('请先连接 MQTT', 'err'); return; }
+  log('→ {"type":"capture"} (触发拍照; 观察设备串口日志)');
+  publish({ type: 'capture' });
+};
+
+window.addEventListener('beforeunload', () => { teardownPC(true); });
+
+/* 视频统计 */
+setInterval(() => {
+  if (!pc || !pc.getStats) return;
+  pc.getStats(null).then(stats => {
+    stats.forEach(r => {
+      if (r.type === 'inbound-rtp' && r.kind === 'video') {
+        const kbps = r.bytesReceived ? (r.bytesReceived / 1024).toFixed(0) : 0;
+        $('videoInfo').textContent = `收流: ${r.framesDecoded || 0} 帧, ${kbps} KB, ${r.frameWidth || '?'}x${r.frameHeight || '?'}`;
+      }
+    });
+  }).catch(() => {});
+}, 2000);
+</script>
+</body>
+</html>

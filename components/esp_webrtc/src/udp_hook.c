@@ -34,11 +34,15 @@
 
 #define TAG "UDPH"
 
-/* 同帧 RTP 包最小间隔: 12 包/帧 -> 发包窗口 ~4ms; 40 包/帧 (复杂场景) -> ~13ms.
- * sendto 本身 ~300us/包, 实际包间隔 ~0.5ms; 重传包不限制.
- * 0.2ms: 复杂场景 40 包/帧平滑 8ms (0.3ms 时 12ms), 帧率 17->20fps;
- * 突发峰值 ~1.5MB/s, 重传 3 次 + 5 块发送池兜底, 稳定性实测无影响. */
-#define RTP_PACE_US  (200)
+/* 同帧 RTP 包最小间隔 (2026-10-20 修复文档):
+ * 1080p 4Mbps 平均帧 ~20KB = 15 个 RTP 包; 2ms 间隔 -> 单帧发送窗口 ~30ms,
+ * 与 25fps (40ms/帧) 匹配, 瞬时峰值被摊平到帧间隔内, C5 SDIO/WiFi TX 队列不再
+ * 被整帧突发打满 (原 0.2ms 时 15 包 3ms 内发完, 峰值 >10Mbps)。
+ * 实测日志参考: size≈15672B/f 时 snd≈21013us/f (≈2ms/包)。
+ * 重传包 (不同 RTP ts) 不限制 -> 快速恢复。
+ * 忙等 (esp_rom_delay_us) 是因为 FreeRTOS tick 100Hz (10ms), vTaskDelay 粒度不够;
+ * 喂帧任务在另一核/更高优先级, 吞吐不受影响。 */
+#define RTP_PACE_US  (2000)
 
 /* 与 esp_peer transport/udp.h 布局一致 (v1.5.3, 由 idf_component.lock 锁定) */
 typedef struct {
@@ -50,6 +54,35 @@ typedef struct {
     long int        timeout_usec;
     atomic_int      user_count;
 } udp_socket_t;
+
+/* ENOBUFS 重试累计 (ABR 采样用, 文档 §12.1⑦) */
+static atomic_int s_tx_enobufs = 0;
+
+/* 全局拥塞暂停截止时刻 (esp_timer us): sendto 返回 ENOBUFS 说明 C5 TX 队列已满,
+ * 后续所有包先暂停 5ms 再发, 避免“重试->再溢出”的正反馈 (2026-10-20 修复文档)。 */
+static atomic_llong s_congest_until = 0;
+
+int udp_tx_enobufs(void)
+{
+    return atomic_load(&s_tx_enobufs);
+}
+
+/* 拥塞时全局暂停 (最多 5ms; 忙等保证 1ms 级精度) */
+static inline void udp_congest_wait(void)
+{
+    int64_t until = atomic_load(&s_congest_until);
+    int64_t now = esp_timer_get_time();
+    if (until <= now) {
+        return;
+    }
+    int64_t wait = until - now;
+    if (wait > 5000) {
+        wait = 5000;
+    }
+    if (wait > 0) {
+        esp_rom_delay_us((uint32_t)wait);
+    }
+}
 
 /* used+retain: 本组件无人直接调用此函数, 默认会被 --gc-sections 丢弃
  * (esp_peer 库内部通过弱符号调用); retain 让链接器保留强版本并覆盖弱版本. */
@@ -89,17 +122,23 @@ int udp_socket_sendto(udp_socket_t *udp_socket, esp_peer_addr_t *addr, const uin
     if (len >= 12 && (buf[1] & 0x7f) >= 96 && (buf[1] & 0x7f) <= 127) {
         uint32_t ts = ((uint32_t)buf[4] << 24) | ((uint32_t)buf[5] << 16) |
                       ((uint32_t)buf[6] << 8) | buf[7];
-        static uint32_t s_last_ts = 0;
-        static int64_t  s_last_send = 0;
+        /* 跨线程统计必须原子 (文档 §12.1⑧): 32 位内核上 64 位读会被撕裂,
+         * wait 变成天文数字 -> esp_rom_delay_us 忙等数万秒 -> 线程卡死。 */
+        static atomic_uint  s_last_ts = 0;
+        static atomic_llong s_last_send = 0;
         int64_t now = esp_timer_get_time();
-        if (ts == s_last_ts) {
-            int64_t wait = s_last_send + RTP_PACE_US - now;
+        if (ts == (uint32_t)atomic_load(&s_last_ts)) {
+            int64_t wait = (int64_t)atomic_load(&s_last_send) + RTP_PACE_US - now;
+            /* 等待上限兜底: 设计值 0.2ms, 超过 20ms 必为异常读数 -> 直接发包 */
+            if (wait > 20000) {
+                wait = 20000;
+            }
             if (wait > 0) {
                 esp_rom_delay_us((uint32_t)wait);
             }
         }
-        s_last_ts = ts;
-        s_last_send = esp_timer_get_time();
+        atomic_store(&s_last_ts, (unsigned)ts);
+        atomic_store(&s_last_send, esp_timer_get_time());
     }
 
     uint32_t retry_count = 0;
@@ -108,6 +147,7 @@ RETRY:
         /* 诊断: 前 120 次 sendto 耗时 + 前 40 个视频 RTP 包头 */
         static int s_t_n = 0, s_rtp_n = 0;
         static uint32_t s_diag_last_ts = 0;
+        udp_congest_wait();   /* 全局拥塞暂停 (ENOBUFS 后 5ms) */
         int64_t t0 = esp_timer_get_time();
         ret = sendto(fd, buf, len, 0, (struct sockaddr *)&addr_storage, addr_len);
         int64_t dt = esp_timer_get_time() - t0;
@@ -127,23 +167,22 @@ RETRY:
         }
     }
     if (ret < 0) {
-        if ((errno == ENOBUFS || errno == 12) && retry_count < 2) {
-            usleep(20 * 1000);
-            fd_set write_set;
-            struct timeval tv = { .tv_usec = 5000 };
-            FD_ZERO(&write_set);
-            FD_SET(fd, &write_set);
-            retry_count++;
-            if ((ret = select(fd + 1, NULL, &write_set, NULL, &tv)) < 0) {
-                ESP_LOGE(TAG, "Failed to select: %s", strerror(errno));
-                atomic_fetch_sub(&udp_socket->user_count, 1);
-                return -1;
+        if (errno == ENOBUFS || errno == 12) {
+            atomic_fetch_add(&s_tx_enobufs, 1);   /* ABR 采样: 发送拥塞信号 */
+            /* 全局拥塞暂停 5ms: 同一时刻其它发送也先等, 避免风暴式重试 */
+            atomic_store(&s_congest_until, esp_timer_get_time() + 5000);
+            if (retry_count < 3) {
+                retry_count++;
+                esp_rom_delay_us(1000);   /* 1ms 级重试 (usleep 会被 100Hz tick 放大到 10ms) */
+                goto RETRY;
             }
-            goto RETRY;
-        }
-        if (retry_count > 0) {
             atomic_fetch_sub(&udp_socket->user_count, 1);
             return -200;
+        }
+        if (errno == EBADF) {
+            /* peer 重建期间旧 socket 已被关闭: 发送任务可能还在跑 -> 非错误, 静默返回 */
+            atomic_fetch_sub(&udp_socket->user_count, 1);
+            return -1;
         }
         ESP_LOGE(TAG, "Failed to sendto: %d %s", errno, strerror(errno));
         ret = -1;

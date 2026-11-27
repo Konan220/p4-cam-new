@@ -24,6 +24,31 @@ static esp_netif_t *s_sta_netif = NULL;
 static wifi_scan_result_callback_t s_scan_cb = NULL;
 // 配网模式：停止自动重连（BLE who 触发；init_wifi 复位）
 static bool s_stop_reconnect = false;
+// WiFi 事件 handler 实例（deinit 时注销，避免重复配网后 handler 累积）
+static esp_event_handler_instance_t s_wifi_evt_inst = NULL;
+static esp_event_handler_instance_t s_ip_evt_inst = NULL;
+
+/* 频段策略（2026-10-25 重写）：交给 C5 自动选择。
+ * C5 为 2.4G + 5G 双频，驱动默认 WIFI_BAND_MODE_AUTO，无需主机侧干预。
+ *
+ * ⚠️ 绝不要在运行期调用 esp_wifi_set_band_mode()：
+ *   ① 该 API 要求 WiFi 已 start（否则 ESP_ERR_WIFI_NOT_STARTED），且切换 band 会重启 STA；
+ *   ② esp_hosted 2.12.6 rpc_wrap.c 在 STA_STOP 时置 netif_started=false，
+ *      而 STA_START 的 post 又被 is_wifi_netif_started() 拦住 —— 状态机失步后
+ *      StaConnected 因 `if (!netif_connected && netif_started)` 被丢弃，
+ *      上层收不到 STA_CONNECTED / GOT_IP → esp_netif 不跑 DHCP → "已关联无 IP" 永久离线。
+ *   2026-10-25 实测（SSID=CMCC-4WXF，只有 2.4G）：原"强制 5G + 3 次失败回退 AUTO"
+ *   导致每次尝试 14.4s、3 次共 43s（超出 App 端 30s 超时），且回退瞬间 STA 停止后再无 IP。
+ *
+ * 因此只在 esp_wifi_start() 之前设一次国家码 CN（保证国内 2.4G 1~13 / 5G 信道可用），
+ * 连接频段完全由 C5 自动决定。 */
+static void wifi_apply_country_code(void)
+{
+    esp_err_t err = esp_wifi_set_country_code("CN", true);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "设置国家码 CN 失败: %s", esp_err_to_name(err));
+    }
+}
 
 /* ===== 分信道扫描（配网用）：扫一个信道 → 立即 BLE 回传该信道 AP → 自动扫下一信道 =====
  * 背景：原来全信道(channel=0)一次扫完再发，App 需等全部信道完成才看到列表（很慢）。
@@ -112,6 +137,8 @@ static void event_handler(void *arg, esp_event_base_t event_base, int32_t event_
         if (s_stop_reconnect || s_scan_running) {
             ESP_LOGI(TAG, "配网模式：不自动连接");
         } else {
+            /* 频段交给 C5 自动选择（默认 AUTO 双频）：
+             * 此处不切 band mode（切换会重启 STA 并让 esp_hosted 事件状态机失步）。 */
             esp_wifi_connect();
             // 通知连接开始
             if (s_wifi_callback) {
@@ -119,12 +146,18 @@ static void event_handler(void *arg, esp_event_base_t event_base, int32_t event_
             }
         }
     } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
+        wifi_event_sta_disconnected_t *disc = (wifi_event_sta_disconnected_t *)event_data;
+        if (disc) {
+            /* reason 便于定位：15=4WAY_HANDSHAKE_TIMEOUT(密码错) / 201=NO_AP_FOUND /
+             * 2=AUTH_EXPIRE / 8=ASSOC_LEAVE / 205=CONNECTION_FAIL */
+            ESP_LOGW(TAG, "断开原因: reason=%d", disc->reason);
+        }
         /* 配网模式（BLE who 触发）：不再自动重连旧 WiFi，避免干扰配网 */
         if (s_stop_reconnect) {
             ESP_LOGI(TAG, "配网模式：已停止自动重连");
         } else if (s_retry_num < EXAMPLE_ESP_MAXIMUM_RETRY) {
-            esp_wifi_connect();
             s_retry_num++;
+            esp_wifi_connect();
             ESP_LOGI(TAG, "重连尝试 %d/%d", s_retry_num, EXAMPLE_ESP_MAXIMUM_RETRY);
             if (s_wifi_callback) {
                 s_wifi_callback(WIFI_EVENT_CONNECTING, NULL);
@@ -146,6 +179,16 @@ static void event_handler(void *arg, esp_event_base_t event_base, int32_t event_
         ESP_LOGI(TAG, "获得IP地址:" IPSTR, IP2STR(&event->ip_info.ip));
         s_retry_num = 0;
         xEventGroupSetBits(s_wifi_event_group, WIFI_CONNECTED_BIT);
+
+        /* 打印实际连接信道/RSSI（判断是否真的落在 5G） */
+        {
+            wifi_ap_record_t ap_info;
+            if (esp_wifi_sta_get_ap_info(&ap_info) == ESP_OK) {
+                ESP_LOGI(TAG, "已连接 AP: ch=%d RSSI=%d (%s)",
+                         ap_info.primary, ap_info.rssi,
+                         ap_info.primary >= 36 ? "5G" : "2.4G");
+            }
+        }
 
         // GOT_IP 时设置主机名 (esp_hosted/C6 已就绪, 可安全获取 WiFi MAC)
         if (s_sta_netif) {
@@ -196,6 +239,11 @@ esp_err_t wifi_scan_aps(wifi_scan_result_callback_t cb) {
     if (cb == NULL) return ESP_ERR_INVALID_ARG;
     s_scan_cb = cb;
 
+    /* ⚠️ 必须在 esp_wifi_start() 之前置位：STA_START 事件在 start 返回前就可能
+     * 回调，若此时 s_scan_running=false 会发起旧 WiFi 连接、打断配网扫描。 */
+    s_scan_running = true;
+    s_scan_chan = SCAN_START_CHANNEL;
+
     /* 确保 WiFi 驱动已 init 且已 start（STA 模式）：
      * 新设备 init_wifi 无 ssid 时会提前 return（驱动已 init 但未 start） */
     if (!s_wifi_driver_inited) {
@@ -203,29 +251,32 @@ esp_err_t wifi_scan_aps(wifi_scan_result_callback_t cb) {
         esp_event_loop_create_default();
         if (!s_netif_init_done) {
             esp_netif_t *sta = esp_netif_create_default_wifi_sta();
-            if (!sta) { s_scan_cb = NULL; return ESP_FAIL; }
+            if (!sta) { s_scan_cb = NULL; s_scan_running = false; return ESP_FAIL; }
             s_sta_netif = sta;
             s_netif_init_done = true;
         }
         wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
-        if (esp_wifi_init(&cfg) != ESP_OK) { s_scan_cb = NULL; return ESP_FAIL; }
+        if (esp_wifi_init(&cfg) != ESP_OK) { s_scan_cb = NULL; s_scan_running = false; return ESP_FAIL; }
         s_wifi_driver_inited = true;
         if (s_wifi_event_group == NULL) s_wifi_event_group = xEventGroupCreate();
-        esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &event_handler, NULL, NULL);
-        esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &event_handler, NULL, NULL);
+        esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &event_handler, NULL, &s_wifi_evt_inst);
+        esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &event_handler, NULL, &s_ip_evt_inst);
         esp_wifi_set_mode(WIFI_MODE_STA);
+        wifi_apply_country_code();  /* 国家码须在 start 前设置（与 init_wifi 保持一致） */
         esp_wifi_start();
         wifi_initialized = true;
     } else if (!wifi_initialized) {
         /* 驱动已 init 但未 start */
         esp_wifi_set_mode(WIFI_MODE_STA);
+        wifi_apply_country_code();
         esp_wifi_start();
         wifi_initialized = true;
     }
 
+    /* 频段保持驱动默认 AUTO（2.4G+5G），不做任何切换：
+     * 运行期调用 esp_wifi_set_band_mode() 会重启 STA，导致 esp_hosted 事件状态机失步。 */
+
     /* 发起分信道主动扫描（从信道 1 开始；每个信道 SCAN_DONE 后立即回传并自动下一信道） */
-    s_scan_running = true;
-    s_scan_chan = SCAN_START_CHANNEL;
     scan_next_channel();
     ESP_LOGI(TAG, "WiFi 分信道扫描已启动 (1~%d)", SCAN_END_CHANNEL);
     return ESP_OK;
@@ -263,9 +314,9 @@ void init_wifi(wifi_callback_t callback) {
     // 步骤 4: 创建事件组用于任务同步
     s_wifi_event_group = xEventGroupCreate();
 
-    // 步骤 5: 注册事件处理程序
-    esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &event_handler, NULL, NULL);  // 注册Wi-Fi事件处理
-    esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &event_handler, NULL, NULL); // 注册IP事件处理
+    // 步骤 5: 注册事件处理程序（保存实例句柄，deinit 时注销，避免重复配网后 handler 累积）
+    esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &event_handler, NULL, &s_wifi_evt_inst);
+    esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &event_handler, NULL, &s_ip_evt_inst);
 
     // 从nvs获取Wi-Fi配置
     const char *ssid = nvsGet("ssid");
@@ -305,6 +356,9 @@ void init_wifi(wifi_callback_t callback) {
     esp_wifi_set_config(WIFI_IF_STA, &wifi_config);
 
     // 步骤 8: 启动Wi-Fi
+    /* 国家码必须在 start 之前设置（运行期改会重启 PHY/STA）；
+     * 频段保持驱动默认 AUTO，由 C5 自动选择 2.4G / 5G（见文件头频段策略说明）。 */
+    wifi_apply_country_code();
     esp_wifi_start();
     // 注意：set_inactive_time 必须在 WiFi 启动后调用，否则从机会返回 ESP_ERR_INVALID_STATE
     esp_wifi_set_inactive_time(WIFI_IF_STA, 15000); // 设置STA非活动超时时间为15秒
@@ -339,9 +393,34 @@ void deinit_wifi(void) {
         vEventGroupDelete(s_wifi_event_group); // 删除事件组
         s_wifi_event_group = NULL;
     }
+    /* 注销事件 handler：否则每次配网 deinit→init 都会再注册一份，
+     * DISCONNECTED 被多份 handler 重复处理 → 并发 esp_wifi_connect() + 重试计数翻倍 */
+    if (s_wifi_evt_inst) {
+        esp_event_handler_instance_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID, s_wifi_evt_inst);
+        s_wifi_evt_inst = NULL;
+    }
+    if (s_ip_evt_inst) {
+        esp_event_handler_instance_unregister(IP_EVENT, IP_EVENT_STA_GOT_IP, s_ip_evt_inst);
+        s_ip_evt_inst = NULL;
+    }
     esp_wifi_stop();                       // 停止Wi-Fi
     esp_wifi_deinit();                     // 反初始化Wi-Fi驱动
     s_wifi_driver_inited = false;
     wifi_initialized = false;
     ESP_LOGI(TAG, "Wi-Fi已反初始化");      // 日志输出
+}
+
+/* 是否已获得 IPv4 地址（STA netif）
+ * ⚠️ esp_wifi_sta_get_ap_info() 只反映"已关联"，关联成功但 DHCP 失败时仍返回 ESP_OK，
+ * 因此监控任务必须额外用本函数判断，否则会卡在"已关联无 IP"且永不重连。 */
+bool wifi_has_ip(void)
+{
+    if (s_sta_netif == NULL) {
+        return false;
+    }
+    esp_netif_ip_info_t ip_info = {0};
+    if (esp_netif_get_ip_info(s_sta_netif, &ip_info) != ESP_OK) {
+        return false;
+    }
+    return ip_info.ip.addr != 0;
 }

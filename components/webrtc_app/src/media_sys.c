@@ -50,6 +50,11 @@
                                      * 真正的 RST 从未拉低 -> "I2C 可响应但 MIPI 不出流". */
 #define CAM_PWDN_PIN    -1          /* 掉电由 IO0 统一控制 (官方 BOARD_CSI_PWDN_PIN=-1) */
 #define CAM_VIDEO_DEV   "/dev/video0"
+/* 基础视频链路 flags: 全部 - JPEG 抓拍设备.
+ * JPEG 设备 (/dev/video10) 由 camera_init() 单独创建:
+ * esp_video 的 fail1 回滚不彻底, 任何设备注册失败都会让整个 esp_video_init
+ * 失败且残留状态 -> 把 JPEG 留在主链路里会让一次偶发 VFS/资源问题毁掉摄像头. */
+#define CAM_BASE_INIT_FLAGS  (ESP_VIDEO_INIT_FLAGS_ALL & ~ESP_VIDEO_INIT_FLAGS_JPEG_ENC)
 
 /* ==================== 合成彩条模式 ====================
  * 绕过已损坏的 MIPI-CSI D-PHY (VDD_MIPI_DPHY 曾接 3.3V 击穿):
@@ -67,10 +72,14 @@ static i2c_master_bus_handle_t s_i2c_handle = NULL;
 static bool s_built = false;
 
 /* ==================== 音频状态 (ES8311 + esp_capture 音频管道) ==================== */
+/* 2026-10-16: P4_VOICE_TALK_ENABLE=0 时仅这两个恒 NULL 并传给 esp_webrtc
+ * (pc_start 跳过音频 sink); s_aud_src/s_audio_render 只在启用宏的音频函数里用 */
 static esp_capture_handle_t s_audio_capture = NULL;
+static av_render_handle_t s_player = NULL;
+#if P4_VOICE_TALK_ENABLE
 static esp_capture_audio_src_if_t *s_aud_src = NULL;
 static audio_render_handle_t s_audio_render = NULL;
-static av_render_handle_t s_player = NULL;
+#endif
 
 /* ==================== 摄像头初始化 ==================== */
 /* 清理已分配的硬件资源 (I2C), 供失败路径调用 */
@@ -134,6 +143,10 @@ static int camera_init(void)
     esp_err_t ret = ESP_FAIL;
     for (int attempt = 1; attempt <= 5; attempt++) {
         if (attempt > 1) {
+            /* 清理上次失败的残留: esp_video 的 fail1 回滚不彻底 (例如失败后
+             * ISP 的 /dev/video20 仍留在 VFS 里), 不清理就重试会连环挂在
+             * "Failed to register video VFS dev name=video20" */
+            esp_video_deinit();
             /* sensor 挂死后重新上电复位: IO0 拉低再拉高 (模组 LDO 掉电再上电) */
             gpio_set_level(CAM_PWR_PIN, 0);
             vTaskDelay(pdMS_TO_TICKS(50));
@@ -141,7 +154,7 @@ static int camera_init(void)
             vTaskDelay(pdMS_TO_TICKS(100));
             ESP_LOGI(TAG, "Camera power cycle before retry %d/5 (IO%d)", attempt, CAM_PWR_PIN);
         }
-        ret = esp_video_init(&cam_config);
+        ret = esp_video_init_with_flags(&cam_config, CAM_BASE_INIT_FLAGS);
         if (ret == ESP_OK) {
             /* esp_video_init 在 sensor detect 失败时也会返回 ESP_OK (esp_video 组件行为),
              * 必须验证 /dev/video0 真的创建了, 否则是假成功.
@@ -165,9 +178,20 @@ static int camera_init(void)
     }
     ESP_LOGI(TAG, "Camera initialized: %s", CAM_VIDEO_DEV);
 
+    /* 4. JPEG 抓拍设备 (/dev/video10) 单独创建 (camera_capture 拍照用, M2M YUV420->JPEG).
+     *    失败仅告警: 拍照不可用, 但视频链路 (video0/11/20) 不受影响 */
+    esp_video_init_config_t jpeg_only_cfg = {0};
+    esp_err_t jret = esp_video_init_with_flags(&jpeg_only_cfg, ESP_VIDEO_INIT_FLAGS_JPEG_ENC);
+    if (jret != ESP_OK) {
+        ESP_LOGW(TAG, "JPEG snapshot device (/dev/video10) init failed: 0x%x (snapshot unavailable, video OK)", jret);
+    } else {
+        ESP_LOGI(TAG, "JPEG snapshot device ready (/dev/video10)");
+    }
+
     return 0;
 }
 
+#if P4_VOICE_TALK_ENABLE
 /* esp_capture 线程调度: OPUS SILK 编码/解码栈需求大, 默认 4KB 会 Stack protection
  * fault 崩溃 (silk_encode_frame_FIX / silk_decode_core 实测). 全部 capture 线程
  * 给 32KB (线程栈在 PSRAM stack_in_ext=1, 内存充足, 一次到位避免漏配) */
@@ -267,6 +291,7 @@ static void audio_deinit(void)
     s_aud_src = NULL;
     audio_board_deinit();
 }
+#endif /* P4_VOICE_TALK_ENABLE */
 
 /* ==================== 公开接口 ==================== */
 int media_sys_buildup(void)
@@ -291,6 +316,7 @@ int media_sys_buildup(void)
         return -1;
     }
 #endif /* MEDIA_SYS_SYNTH_BARS */
+#if P4_VOICE_TALK_ENABLE
     /* 音频: ES8311 已焊回 (2026-08-17), 启用双向对讲.
      * ⚠️ ES8311 与 SC2336 共用 I2C (SDA=7 SCL=8): 若 ES8311 供电异常会把总线拉死
      * 导致 SC2336 启动失败 (sccb transmit error) -> 无视频; 若出现该现象检查 ES8311
@@ -298,6 +324,11 @@ int media_sys_buildup(void)
     if (audio_init() != 0) {
         ESP_LOGW(TAG, "Audio init failed, continue video only");
     }
+#else
+    /* 2026-10-16 产品决策: P4 取消语音对讲 (宏见 audio_board.h) —— 不初始化
+     * ES8311/I2S, 不建音频管道; WebRTC 纯视频会话 (SDP 无音频轨道) */
+    ESP_LOGI(TAG, "Voice talk DISABLED (P4_VOICE_TALK_ENABLE=0): video-only");
+#endif
     /* B 方案: 摄像头 esp_video_init -> /dev/video0;
      * H.264 编码由 esp_webrtc 内部 V4L2 M2M (v4l2_m2m) 完成;
      * 音频由 esp_capture 管道完成 (OPUS 编码/解码). */
@@ -320,7 +351,9 @@ int media_sys_get_provider(esp_webrtc_media_provider_t *provider)
     }
     /* B 方案: 视频编码由 v4l2_m2m 提供 (esp_webrtc 不建视频 sink);
      * 音频使用 esp_capture 管道 (capture 供 esp_webrtc 建音频 sink,
-     * player 供远端音频解码播放). */
+     * player 供远端音频解码播放).
+     * ⚠️ P4_VOICE_TALK_ENABLE=0 时两字段恒为 NULL → esp_webrtc 跳过音频
+     * sink/capture (pc_start 双重判断: provider.capture && audio_info.codec). */
     provider->capture = s_audio_capture;
     provider->player = s_player;
     return 0;
@@ -328,7 +361,9 @@ int media_sys_get_provider(esp_webrtc_media_provider_t *provider)
 
 void media_sys_deinit(void)
 {
+#if P4_VOICE_TALK_ENABLE
     audio_deinit();
+#endif
     if (s_i2c_handle) {
         i2c_del_master_bus(s_i2c_handle);
         s_i2c_handle = NULL;

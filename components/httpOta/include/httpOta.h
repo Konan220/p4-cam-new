@@ -11,11 +11,9 @@ extern "C"
 
 // ============================ Config area ============================
 
-// Product name suffix for OTA URL
-#define OTA_PRODUCT_SUFFIX "ESP_P4_CAT"
-
-// OTA server URL (required)
-#define OTA_SERVER_URL "http://service.app.bunopili.cn/api/ota/upgrade?name=" OTA_PRODUCT_SUFFIX
+// 注: 旧的 OTA_PRODUCT_SUFFIX / OTA_SERVER_URL 常量（直连 bunopili 旧站）与
+//     start_ota_update()/check_ota_update() 遗留接口已于 2026-10-16 清理
+//     （URL 一律由云端 MQTT 下发; 见 docs.md §14）。
 
 // 证书配置（HTTPS 使用）
 #define OTA_CERTIFICATE_PEM NULL // 对于 HTTP，设置为 NULL
@@ -44,12 +42,6 @@ extern "C"
     esp_err_t init_ota(ota_callback_t callback);
 
     /**
-     * @brief 开始 OTA 更新（使用配置中的默认 URL）
-     * @return esp_err_t 错误码
-     */
-    esp_err_t start_ota_update(void);
-
-    /**
      * @brief 开始 OTA 更新（使用自定义 URL）
      * @param url 固件下载 URL
      * @return esp_err_t 错误码
@@ -61,13 +53,6 @@ extern "C"
      * @return esp_err_t 错误码
      */
     esp_err_t stop_ota_update(void);
-
-    /**
-     * @brief 检查是否有可用更新
-     * @param update_available 输出参数，true 表示有更新
-     * @return esp_err_t 错误码
-     */
-    esp_err_t check_ota_update(bool *update_available);
 
     /**
      * @brief 获取当前固件版本

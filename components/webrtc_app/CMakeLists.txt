@@ -11,5 +11,5 @@ idf_component_register(
              espressif__esp_video_codec espressif__esp_h264
              espressif__media_lib_sal espressif__esp_peer esp_timer mqtt
              nvs_flash espressif__cjson espressif__esp_codec_dev
-             mqttClient
+             mqttClient nvskv ws2812 bles rtc_peer
 )
