@@ -79,3 +79,6 @@ Desktop.ini
 *.workspace # General workspace files, can be from various tools
 *.suo       # Visual Studio Solution User Options
 *.sln.docstates # Visual Studio
+
+# AOCI local host config (machine-bound absolute paths; do not commit)
+.vscode/mcp.json

@@ -1055,6 +1055,14 @@ static void m2m_feeder_task(void *arg)
 }
 #endif /* !M2M_SYNTH_BARS */
 
+/* V4L2 M2M 路径的等价实现: 该路径的喂帧任务本身就是阻塞取帧,
+ * 发送侧等一个 tick 即可, 这里退化为简单超时等待。 */
+bool v4l2_m2m_wait_frame(uint32_t timeout_ms)
+{
+    vTaskDelay(pdMS_TO_TICKS(timeout_ms > 0 ? timeout_ms : 1));
+    return false;
+}
+
 void v4l2_m2m_put_frame(void)
 {
     if (!s_m2m.started) {

@@ -43,11 +43,26 @@ bool rtc_link_connected(void);
  *        释放编码器, 避免 ICE 短暂抖动时把编码器停掉导致浏览器解码器失步。
  */
 bool rtc_link_session_active(void);
-int rtc_link_send_video(const uint8_t *data, int size);
+/** 诊断: 连接判定失败的原因分布 (锁竞争 / 无会话), 用于定位发送侧静默丢帧 */
+void rtc_link_conn_skip_stats(uint32_t *lock_busy, uint32_t *no_sess);
+int rtc_link_send_video(const uint8_t *data, int size, uint32_t pts);
 int rtc_link_send_audio(const uint8_t *data, int size);
 
 /** 对端请求关键帧 (PLI) 的累计次数; 上层据此强制 IDR */
 uint32_t rtc_link_pli_count(void);
+/** 浏览器 RR 报告的接收质量 (frac 为 0~255 的丢包率×256, count 为 0 表示对端没发 RR;
+ *  jitter_rtp 为 RR 里的到达间隔抖动, 单位是 RTP 时间戳刻度 (÷90 = ms)) */
+void rtc_link_rr_stats(uint32_t *frac_lost, uint32_t *cum_lost, uint32_t *rr_count,
+                       uint32_t *jitter_rtp);
+/** 重传命中情况: ok=补上, miss=超出缓存窗口/被限流; future=浏览器要的 seq
+ *  比最后发出的还新 (说明我们的 seq 有断档), old=已滑出缓存窗口。 */
+void rtc_link_retx_stats(uint32_t *ok, uint32_t *miss, uint32_t *future, uint32_t *old);
+/** miss 的成因拆分: limited=被重传令牌桶挡掉, nofind=重传缓存里确实没有,
+ *  backmax=nofind 时"落后最后入队 seq 多少个包"的累计最大值。backmax 远小于
+ *  缓存槽数 => 不是缓存太浅, 而是那些 seq 从未被存过 (或 ssrc 对不上)。 */
+void rtc_link_retx_stats_alt(uint32_t *limited, uint32_t *nofind, uint32_t *backmax);
+/** 设备实际发出的帧数/RTP 包数 (不含重传), 用于和浏览器侧对账。 */
+void rtc_link_tx_counters(uint32_t *frames, uint32_t *pkts);
 
 /**
  * @brief 浏览器最近一次 REMB 带宽估计 (bps), 0 = 未收到。

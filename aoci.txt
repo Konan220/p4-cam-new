@@ -1,0 +1,7 @@
+#AOCI-ROOT-MANIFEST: 1
+#Format-Version: cognition-volumes/v1
+#Locale: zh-CN
+#Project: P4Cam_Pet：ESP32-P4 主控 + ESP32-C5 联网的 WebRTC 智能摄像头固件
+#Global-Invariants: 联网与 BLE 均经 ESP-Hosted 走 C5，P4 无原生 WiFi MAC；视频链固定 SC2336→V4L2 M2M 硬编 H.264，ENC_BUF_NUM≥4 且队列深度小于它；喂给 esp_peer 的 PTS 取 esp_timer*3/10000；peer_state 只写 0~8 状态；relay MTU 1360；MQTT 关闭 clean session；OPUS 固定 48k/2ch 需重采样为 I2S 格式；CMake 须在 project() 前置 CONFIG_ESP32P4_REV_MIN_FULL=301；保留 --wrap=stun_parse_msg_buf
+#Volume: id=meta kind=meta path=aoci.meta.txt format=meta-v1 depends=- state=enabled
+#Volume: id=code kind=code path=aoci.code.txt format=object-fras-v2 depends=meta state=enabled

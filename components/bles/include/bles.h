@@ -83,6 +83,18 @@ void ble_send_data(const uint8_t *data, uint16_t length);
  */
 void ble_deinit(void);
 
+/**
+ * @brief 视频播放门控: 播放时停止广播 (C5 的 BLE/WiFi 共用 2.4G 射频),
+ *        停播后恢复。已建立的 BLE 连接不受影响 (不会断开)。
+ * @param suppress true=停止广播, false=恢复广播
+ */
+void ble_adv_suppress(bool suppress);
+
+/**
+ * @brief 当前是否因播放而被抑制广播
+ */
+bool ble_adv_is_suppressed(void);
+
 #ifdef __cplusplus
 }
 #endif

@@ -60,6 +60,7 @@ CONFIG_LWIP_TCP_OOSEQ_MAX_PBUFS=8
 
 # ---- esp_wifi_remote WiFi optimization (C5 slave, 12Mbps WebRTC) ----
 # Buffers: 32 -> 64, keep up with high bitrate streaming
+CONFIG_WIFI_RMT_STATIC_RX_BUFFER_NUM=16
 CONFIG_WIFI_RMT_DYNAMIC_RX_BUFFER_NUM=64
 CONFIG_WIFI_RMT_DYNAMIC_TX_BUFFER_NUM=64
 # BA window: 6 -> 32, throughput bottleneck for 12Mbps
@@ -128,8 +129,10 @@ CONFIG_MBEDTLS_SSL_DTLS_SRTP=y
 # CRITICAL: GMTSSL1_1 makes IDF remove ssl_tls.c without adding port replacement -> link errors
 # CONFIG_MBEDTLS_SSL_PROTO_GMTSSL1_1 is not set
 
-CONFIG_CAMERA_SC2336_CUSTOMIZED_IPA_JSON_CONFIGURATION_FILE=y
-CONFIG_CAMERA_SC2336_CUSTOMIZED_IPA_JSON_CONFIGURATION_FILE_PATH="components/camera_config/sc2336_custom.json"
+# ISP 调优文件 (IPA) 必须用官方默认: 自定义副本曾把 AGC 的 AE 目标亮度从 57 抬到 90、
+# 曝光上限 1.5->2.5, 1080p 日光下整幅过曝 (高光三通道各自截顶 -> 品红偏色 + 细节全丢)。
+# 官方默认 (target_low 54 / target 64 / target 57, exposure.max 1.5) 才是标定值。
+CONFIG_CAMERA_SC2336_DEFAULT_IPA_JSON_CONFIGURATION_FILE=y
 
 # ---- VFS 槽位扩容 (默认 8 不够, 2026-02 抓拍回归修复) ----
 # 占用者: /dev/null + /dev/console + /dev/uart + /dev/secondary (console) +

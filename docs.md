@@ -1340,11 +1340,11 @@ P2P **22~27fps**、丢包 0、解码率 99.8~100%），本项目 M2M 路径长�
 | 项 | 取值 | 说明 |
 |---|---|---|
 | 新文件 | `components/esp_webrtc/src/h264_direct.c` | 与 `v4l2_m2m.c` **同一套 `v4l2_m2m_*` API**，CMake 按开关二选一 |
-| 编码参数 | 1080p25 / **2Mbps** / GOP 50 / QP 26..48 | 直连时 BITRATE 即真实目标；旧的 800K+GOP10 是 M2M 缺陷的补丁，不适用 |
-| 采集缓冲 | `CAP_BUF_NUM 4`（旧 2） | 2 块时帧率锁 20fps；4 块 = 喂1+编码1+DMA写1+余量1 |
-| 帧队列 / 发送池 | `FRAME_Q 6` / `7 × 128KB` | 吸收一次完整 IDR 发送峰值；池 = 队列 + 1 |
-| PTS | 固定步进，但单位必须是 **90kHz÷300**（25fps → 步进 **12**） | ⚠️ **上板踩过的坑**：本项目 esp_peer 预编译库把 RTP ts ×300（§26 已记）；按 90kHz 写 3600 会被再×300 → 每帧 12s，浏览器 `fps 0.0 / 解码率 3%`。修正后 25.0fps / 99.7% |
-| 线程 | `h264_feed` 绑 core1 / prio 21 | 编码 30ms + 节拍 40ms，只剩 10ms 余量 |
+| 编码参数 | 1080p25 / **2Mbps** / GOP 120 / QP **32**..48 | 直连时 BITRATE 即真实目标；旧的 800K+GOP10 是 M2M 缺陷的补丁，不适用。QP 下限 32 的理由见 §29 |
+| 采集缓冲 | `CAP_BUF_NUM 3`（旧 2） | 2 块时帧率锁 20fps；3 块 = 喂1+编码1+DMA写1（下限） |
+| 帧队列 / 发送池 | `FRAME_Q 8` / `9 × 256KB` | 吸收一次完整 IDR 发送峰值；池 = 队列 + 1 |
+| PTS | 取 V4L2 `cap.timestamp`（驱动在帧完成中断里打点），rtc_session 侧用 `pts×300` 还原 90kHz | ⚠️ 上板踩过的坑见 §26/§29；不要用 `esp_timer_get_time()` 墙钟（会把编码/调度抖动传成帧间隔抖动） |
+| 线程 | `h264_feed` 绑 core1 / prio 21；`pc_send`、`rtc_session` 也绑 core1 | CPU1 是视频专用核，信令/MQTT/BLE/lwIP 留 core0（§29） |
 | 强制关键帧 | **GOP 置 1 → 编码一帧 → 恢复 GOP** | esp_h264 **1.3.0 无 `esp_h264_enc_force_idr()`**（1.4+ 才有；升级会破坏 esp_video 2.3.0 依赖解析）；一次请求 = 2 个 IDR，2.5s 限频覆盖 |
 | ABR | `esp_h264_enc_set_bitrate()` 真正重配码控 | M2M 路径下该调用是空操作，直连后 LAN/WAN/RELAY 分档与 AIMD **才真正生效**（`webrtc_app.c` 连接分支已改为真正下发 `link_target`） |
 | ABR/AIMD 参数（移植自 p4cam） | 压力=ENOBUFS≥5 或 drop_active≥8（5s 窗口）；×3/4 快降、×5/4 慢升（需 3 个干净窗口 15s）；下限 `ceiling×3/4`（≥1M 时）且 ≥600k；暖机 6s | 只用 esp_peer 能取到的计数（REMB/NACK 属 rtc_peer，取不到）；**仅直连路径编译**，回滚 M2M 不会出现假日志 |
@@ -1422,8 +1422,128 @@ P2P **22~27fps**、丢包 0、解码率 99.8~100%），本项目 M2M 路径长�
 4. **中继路径误判 WAN**：`to_is_remote_relay()` 只认一条 remote relay 候选，浏览器同时给 UDP/TCP 两个
    TURN 分配时选中的可能是另一条 → `path=WAN` 按 2M 发。修复：目标 IP 是 TURN 服务器且非控制端口即判 relay。
 
-**注意**：rtc_peer 的 RTP 时间戳用墙钟自算（`rtc_session.c:1220`，`(now_ms)*90`），
-**不读编码器 pts** —— `h264_direct.c` 里为 esp_peer ×300 bug 写的「步进 12」在 rtc 路径下无作用但无害。
+**注意**：rtc_peer 的 RTP 时间戳**现在用上层传下来的采集 PTS**（`rtc_session_send_video` 的
+`pts_ms`，按 `×300` 还原 90kHz；只在 `pts_ms==0` 时退回墙钟）。早期版本用墙钟自算会让帧间隔
+跟着 pacing/排队抖动，已修正。
 
 **回退**：`CONFIG_RTC_PEER_USE=n` → 完整回到硬件验证过的 esp_peer 路径（中继 4.3s）；
 `CONFIG_RTC_PEER_ENABLE=n` → 源码也不编译。详见 `docs/P4视频编码直连esp_h264_修复_2026-11-10.md §11`。
+
+## 29. 2026-11-28 卡顿根因：esp_h264 码控 QP 下限 + pacing/重传跨任务污染
+
+### 29.1 结论先行
+
+长期「发 25.0fps / 丢包 0 / 解码率 99% 但时不时卡一下」的真因**不在网络、也不在 CPU**，
+而是 **编码器偶发超发数倍的巨型帧**，加上 **发送侧两处跨任务共享状态**：
+
+| 指标（30s 窗口） | 修复前 | 修复后 |
+|---|---|---|
+| >40KB 的帧数 | 24~38 帧 | 0~5（只剩 IDR） |
+| 单帧最大体积 | 68~138KB | 40~43KB |
+| 单帧发送耗时最大值 `sndmax` | 59~128ms | 21~32ms |
+| 发送间隔最大值 `gapmax` | 84~134ms | 56~66ms |
+| NACK / 重传（每 30s） | 15~429 / 13~441 | 0~16 / 0~32 |
+| 平均帧体积（2M 目标下） | 10.5KB | 9.2~10.5KB（画质不变） |
+
+### 29.2 归因方法（诊断锚点，已固化）
+
+发送侧 `gapmax` 只说明「帧出来晚了」，必须两侧分开看：
+
+- `h264_direct.c` 的 `[stats 30s]`：`pgap`（相邻两次成功入队的最大间隔）、`dqgap`
+  （相邻两次 DQBUF 的最大间隔）、`encmax`、`msyncmax`、`big40`/`maxKB`、`idrReal`（扫位流 NAL type 5）
+- `esp_webrtc.c` 的 `VID 30s`：`gapmax` + **`sndmax`（单帧发送耗时/该帧大小）**
+
+实测修复前：`pgap/dqgap ≈ 48ms`、`encmax ≈ 36.7ms`、`msyncmax ≈ 40us` —— **编码侧完全健康**，
+而 `sndmax = 59~128ms`。结论：空洞出在「单帧太大、发得慢」，不是编码或采集。
+
+### 29.3 根因一：`qp_min=26` 让码控周期性超发
+
+`esp_h264/hw/src/h264_rc.c:76-90` 的码控是**纯反馈**结构：
+
+```c
+prc->qpm = prc->qp_average_frame + prc->eqp;   /* qp_average_frame = 上一帧宏块 QP 均值 */
+*qp = CLIP3(qp_min, qp_max, qpm);
+prc->eqp = CLIP3((int)prc->err_sum, -5, 5);    /* 超预算时还会被强制成 +1 */
+```
+
+也就是它只有 ±5 QP 的纠正权限，一旦掉到 `qp_min` 就会一次性超发数倍，之后要几十帧才收回来。
+`qp_min=26` 时每帧预算 2M/25 = 10.5KB，但实测每 30s 有 24~38 帧 40~138KB（8~13 倍）。
+
+顺带纠正一个旧结论：这些巨型帧**不是 IDR**（`idrReal=6~9` ≈ 自然 GOP 6.25 个），
+而是 P 帧 —— `out.frame_type` 只反映编码器自己的 GOP 记账，必须扫位流里的 NAL type 5 才算准。
+
+**修复**：`HD_MIN_QP 26 → 32`（`M2M_MIN_QP` 保持 26，不影响 M2M 路径）。实测对比：
+
+| qp_min | 平均帧 | 最大帧 | sndmax | gapmax | NACK/30s |
+|---|---|---|---|---|---|
+| 26 | 10.5KB（2.1M） | 138KB | 128ms | 134ms | 15~429 |
+| **32** | **10.0KB（2.1M）** | **43KB** | **31ms** | **62ms** | **7~15** |
+| 36 | 4.1KB（0.8M）✗ 画面变糊 | 0 | 20ms | 56ms | 1~3 |
+
+32 是唯一同时保住满码率（画质不变）又削掉超发尖峰的取值；36 虽然更平滑，但码控被夹住后
+只能输出 0.8M。
+
+### 29.4 根因二：重传 pacing 与媒体 pacing 共用一份截止时刻
+
+`rtc_session.c` 的 `s_pace_us/s_pace_due_us` 是文件级静态变量，媒体帧在 `media_send_task`
+里发（`rtc_link_send_video`），NACK 重传在 `session_task` 里发（`handle_rtcp`）。
+`session_task` 每重传一个包就把 `s_pace_due_us` 往前推一个间隔，媒体任务正在发的这一帧
+就被迫等这些「借来的」时隙 —— 实测 **24KB 的普通帧本该 16ms 发完，实际 49ms**。
+
+修复：拆成 `s_pace_*`（媒体）与 `s_retx_pace_*`（重传）两套，各自推进。
+
+### 29.5 根因三：`retx_send` 持锁调 `sendto`
+
+`send_raw_to` 有 `MSG_DONTWAIT` + 最多 4ms 忙等重试。`retx_send` 原来在持有 `s_retx_mtx`
+时直接 `sendto`，而媒体任务的 `retx_store` 也要这把锁 → 一次 NACK（最多 16 包）能把媒体帧
+堵住最长 64ms。修复：命中后先把包拷到本地，**放锁再发**。
+
+### 29.5b 重传限速 150 → 400 包/s，并给 miss 加归因
+
+`RX 30s` 里 `miss` 是「NACK 补不回来」的总数，但它混了两种完全不同的成因，修法相反：
+
+| 计数 | 含义 | 该动什么 |
+|---|---|---|
+| `lim+` | 被重传令牌桶挡掉 | 提高 `RETX_MAX_PER_SEC_P2P` |
+| `nf+` / `back` | 缓存里确实找不到 / 落后最后入队多少个包 | `back` 接近 640 才是缓存太浅 |
+
+实测把 P2P 限速 150 → 400 后，稳态 `lim+0 nf+0`、`miss` 完全不涨。而连接初期那一次
+`back=1016`（≈5 秒）是**跨会话残留**：重连时 `retx_reset()` 清了缓存，浏览器还在重发上个
+会话的 NACK，全部 miss —— 属重连瞬态，不用管。
+
+### 29.5c 大帧 pacing 整形：实测更差，已回退
+
+曾尝试「len>24KB 的帧按 3Mbps 整形」（45KB IDR → 34 包 × 3.5ms ≈ 120ms），想减少 C5
+那 16 个 static TX buffer 的溢出。A/B 结果：
+
+| 方案 | sndmax | gapmax | cum | miss |
+|---|---|---|---|---|
+| IDR 整形到 ~120ms | 125ms | **158ms** | 22 | 91 |
+| **IDR 也快发（900us/包）** | **26ms** | **66ms** | **3** | **0** |
+
+原因：即使铺到 120ms 仍快于链路真实能承载的 ~180ms，该丢的还是丢；而每 4.8s 一次
+120ms 的强制停发把后续帧全推后，反而制造"每 5 秒卡一下"。**结论：尽快全部塞出去 +
+靠 NACK 重传（有独立 pacing）在 1~2 个 RTT 内补齐，是最优解。**
+
+### 29.6 CPU1 专用视频核
+
+两核本来就 IDLE1≈80~98% / IDLE0≈92~96%，所以这不是「加算力」而是**隔离干扰**：
+`h264_feed`(prio21) + `pc_send`(prio10) + `rtc_session` 全部 `xTaskCreatePinnedToCore(..., 1)`，
+`pc_task`/MQTT/BLE/lwIP/UART 留 core0。实测 `pc_send=2~6%(c1)`、`h264_feed=0%(c1)`、
+`rtc_session=0%(c1)`，25.0fps / `qfull=0` 不变。
+
+### 29.7 看懂页面上的「丢包 / nack」
+
+- `丢包` = `inbound-rtp.packetsLost`，是 Chrome **结算后**的净丢包，NACK 补回来会**回退**。
+- `nack` = `nackCount`，是**只增不减**的累计补包请求数 —— 它涨只说明"曾经丢过并被补回"，
+  单独看它大不代表现在有问题（曾经 3 分钟 0 丢包但 nack 一直在涨就是这种健康态）。
+- 已给页面加 `(+N/s)` 秒增量：`丢包 (+0/s) | nack (+0/s)` 才是"现在到底在不在丢"。
+- 设备侧对应的真值是 `RX 30s` 的 `fl=`（接收端 RR 报的本窗口丢包率，`0.00%` = 这 30s 真没丢）。
+  判读顺序：`fl` → `lim/nf/back`（补包能力）→ `jit`（抖动）→ `pli`（是否在靠 IDR 救场）。
+
+### 29.8 剩余抖动（已确认不可再优化）
+
+稳态 `gapmax=56~66ms`，其中 `pgap=dqgap≈49ms` 是 **CSI 帧到达抖动**（标称 40ms，最大 49ms，
+传感器/驱动侧），剩余部分是一次 40KB IDR 的 31ms 发送时间。要再降只能砍 IDR 体积
+（会动到画质）或改传感器时序（不在本项目可控范围）。`cum` 稳态增长 ≈0.4%/30s，
+`fl` 长期 `0.00%`，`miss` 稳态 0。

@@ -15,6 +15,16 @@
 
 #define TAG "RTC_LINK"
 
+/* retx 统计由 rtc_session.c 维护 (非 static 全局) */
+extern uint32_t g_retx_ok;
+extern uint32_t g_retx_miss;
+extern uint32_t g_retx_future;
+extern uint32_t g_retx_old;
+extern uint32_t g_retx_limited;
+extern uint32_t g_retx_nofind;
+extern uint32_t g_retx_backmax;
+extern uint32_t g_rtp_pkts_sent;
+
 static rtc_link_publish_fn s_publish;
 static rtc_session_t *s_sess;
 /* ⚠️ s_sess 生命周期锁 (关键):
@@ -24,8 +34,16 @@ static rtc_session_t *s_sess;
  * 旧实现是「先 rtc_session_destroy() 后置 NULL」, 中间窗口发送任务照样拿到
  * 旧指针 -> srtp_protect() 访问已释放内存 -> Core0 Load access fault (MTVAL=0xc)
  * 直接重启, 表现就是「切换要等很久」(约 8s = 崩溃+重启+重建)。
- * 现在: 销毁和发送都在锁内, 且发送用非阻塞 take (重建期间丢帧而不是阻塞)。 */
+ * 现在: 锁内只做引用计数取指针 (微秒级), 发送在锁外执行, 销毁方等引用退净再
+ * 释放会话。⚠️ 曾经把整段 send 放在锁内 (9.3ms/帧), 导致 rtc_link_connected()
+ * 的 0 超时探测频繁失败 -> 上层静默丢帧 (实测 30s 丢 102 帧)。 */
 static SemaphoreHandle_t s_sess_lock;
+/* 正在使用会话对象的引用数 (发送/查询在锁外执行期间的保活计数) */
+static volatile int s_sess_refs;
+/* 诊断: rtc_link_connected() 返回 false 的原因分布 */
+volatile uint32_t g_conn_lock_busy;   /* 0 超时抢锁失败 */
+volatile uint32_t g_conn_no_sess;     /* 会话不存在/未连接 */
+static volatile bool s_conn_cached;    /* 最近一次成功的连接判定 (锁竞争时的兜底) */
 static char s_stun[64];
 static uint16_t s_stun_port;
 static char s_turn[64];
@@ -148,8 +166,24 @@ static void destroy_session(void)
     if (s_sess_lock != NULL && xSemaphoreTake(s_sess_lock, pdMS_TO_TICKS(500)) == pdTRUE) {
         rtc_session_t *old = s_sess;
         s_sess = NULL;                 /* 先断引用, 新调用立刻看到 NULL */
+        /* 等锁外发送的引用退干净再释放: 发送路径现在只在锁内取指针,
+         * 真正的 srtp_protect 在锁外跑, 直接 free 会造成 use-after-free。 */
+        for (int i = 0; old != NULL && s_sess_refs > 0 && i < 200; i++) {
+            xSemaphoreGive(s_sess_lock);
+            vTaskDelay(pdMS_TO_TICKS(5));
+            if (xSemaphoreTake(s_sess_lock, pdMS_TO_TICKS(100)) != pdTRUE) {
+                ESP_LOGW(TAG, "destroy_session: lock lost while draining refs");
+                return;
+            }
+        }
         if (old != NULL) {
-            rtc_session_destroy(old);  /* 持锁销毁: 发送路径进不来 */
+            if (s_sess_refs > 0) {
+                /* 200×5ms 还没退完: 宁可泄漏一次会话也不能 UAF 崩溃 */
+                ESP_LOGW(TAG, "destroy_session: %d refs still active, leak to avoid UAF",
+                         (int)s_sess_refs);
+            } else {
+                rtc_session_destroy(old);
+            }
         }
         xSemaphoreGive(s_sess_lock);
     } else {
@@ -314,9 +348,16 @@ bool rtc_link_connected(void)
 {
     /* 非阻塞取锁: 重建中返回 false (此时本就不该认为已连接) */
     if (s_sess_lock == NULL || xSemaphoreTake(s_sess_lock, 0) != pdTRUE) {
-        return false;
+        g_conn_lock_busy++;
+        /* 临界区现在只有微秒级, 还抢不到说明正在重建/销毁。此时用最近一次
+         * 的已知结果, 避免发送侧因为一次瞬时竞争就丢整帧。 */
+        return s_conn_cached;
     }
     bool ok = (s_sess != NULL) && rtc_session_connected(s_sess);
+    if (!ok) {
+        g_conn_no_sess++;
+    }
+    s_conn_cached = ok;
     xSemaphoreGive(s_sess_lock);
     return ok;
 }
@@ -331,43 +372,74 @@ bool rtc_link_session_active(void)
     return ok;
 }
 
-int rtc_link_send_video(const uint8_t *data, int size)
+void rtc_link_conn_skip_stats(uint32_t *lock_busy, uint32_t *no_sess)
+{
+    if (lock_busy) {
+        *lock_busy = g_conn_lock_busy;
+    }
+    if (no_sess) {
+        *no_sess = g_conn_no_sess;
+    }
+}
+/* 会话引用获取/释放:
+ * ⚠️ 原实现把 rtc_session_send_video() 整段放在 s_sess_lock 里 (实测 9.3ms/帧),
+ * 而 rtc_link_connected() / 其他 getter 用 0 超时探测同一把锁 —— 只要发送正在
+ * 进行, 探测就失败, 上层 can_send 立刻为 false 并静默丢帧。实测 30s 内
+ * skip=102 (24.5fps 取出、21fps 发出), 表现为浏览器 15~17fps + 反复 NACK。
+ * 现在锁内只做「指针非空 → 引用 +1」, 真正的发送在锁外进行, 临界区降到微秒级。 */
+static rtc_session_t *sess_acquire(void)
+{
+    if (s_sess_lock == NULL || xSemaphoreTake(s_sess_lock, 0) != pdTRUE) {
+        g_conn_lock_busy++;
+        return NULL;
+    }
+    rtc_session_t *s = s_sess;
+    if (s != NULL) {
+        s_sess_refs++;
+    }
+    xSemaphoreGive(s_sess_lock);
+    return s;
+}
+
+static void sess_release(void)
+{
+    if (s_sess_lock != NULL && xSemaphoreTake(s_sess_lock, pdMS_TO_TICKS(100)) == pdTRUE) {
+        if (s_sess_refs > 0) {
+            s_sess_refs--;
+        }
+        xSemaphoreGive(s_sess_lock);
+    }
+}
+
+int rtc_link_send_video(const uint8_t *data, int size, uint32_t pts)
 {
     s_try_cnt++;
-    /* 非阻塞取锁: 重建会话期间 (destroy/create) 直接丢掉这一帧,
-     * 绝不能让发送任务在这里阻塞或使用已释放的会话。 */
-    if (s_sess_lock == NULL || xSemaphoreTake(s_sess_lock, 0) != pdTRUE) {
+    rtc_session_t *s = sess_acquire();
+    if (s == NULL) {
         s_last_ret = -1;
         return -1;
     }
-    int r = -1;
-    if (s_sess != NULL) {
-        r = rtc_session_send_video(s_sess, data, size, 0);
-        s_last_ret = r;
-        if (r == 0) {
-            s_sent_frames++;
-            s_sent_bytes += (uint32_t)size;
-        }
-    } else {
-        s_last_ret = -1;
+    int r = rtc_session_send_video(s, data, size, pts);
+    s_last_ret = r;
+    if (r == 0) {
+        s_sent_frames++;
+        s_sent_bytes += (uint32_t)size;
     }
-    xSemaphoreGive(s_sess_lock);
+    sess_release();
     return r;
 }
 
 int rtc_link_send_audio(const uint8_t *data, int size)
 {
-    if (s_sess_lock == NULL || xSemaphoreTake(s_sess_lock, 0) != pdTRUE) {
+    rtc_session_t *s = sess_acquire();
+    if (s == NULL) {
         return -1;
     }
-    int r = -1;
-    if (s_sess != NULL) {
-        r = rtc_session_send_audio(s_sess, data, size, 0);
-        if (r == 0) {
-            s_sent_audio++;
-        }
+    int r = rtc_session_send_audio(s, data, size, 0);
+    if (r == 0) {
+        s_sent_audio++;
     }
-    xSemaphoreGive(s_sess_lock);
+    sess_release();
     return r;
 }
 
@@ -384,6 +456,88 @@ uint32_t rtc_link_pli_count(void)
     }
     xSemaphoreGive(s_sess_lock);
     return v;
+}
+
+void rtc_link_rr_stats(uint32_t *frac_lost, uint32_t *cum_lost, uint32_t *rr_count,
+                       uint32_t *jitter_rtp)
+{
+    if (frac_lost) {
+        *frac_lost = 0;
+    }
+    if (cum_lost) {
+        *cum_lost = 0;
+    }
+    if (rr_count) {
+        *rr_count = 0;
+    }
+    if (jitter_rtp) {
+        *jitter_rtp = 0;
+    }
+    if (s_sess_lock == NULL || xSemaphoreTake(s_sess_lock, 0) != pdTRUE) {
+        return;
+    }
+    if (s_sess != NULL) {
+        rtc_session_stats_t st;
+        rtc_session_get_stats(s_sess, &st);
+        if (frac_lost) {
+            *frac_lost = st.rr_frac_lost;
+        }
+        if (cum_lost) {
+            *cum_lost = st.rr_cum_lost;
+        }
+        if (rr_count) {
+            *rr_count = st.rr_count;
+        }
+        if (jitter_rtp) {
+            *jitter_rtp = st.rr_jitter_us;
+        }
+    }
+    xSemaphoreGive(s_sess_lock);
+}
+
+/* 重传命中率: 请求补包 vs 补不到 (缓存窗口外)。miss 高说明浏览器发 NACK 太晚
+ * 或缓存太浅; ok 高而浏览器仍掉帧说明补包回来的太迟 (参考链已断)。
+ * alt 版本额外给出 miss 的两种成因 (limited=令牌桶挡掉 / nofind=缓存里没有) 与
+ * nofind 时的最大回退包数 backmax, 用来判断该调限速还是该加缓存深度。 */
+void rtc_link_retx_stats(uint32_t *ok, uint32_t *miss, uint32_t *future, uint32_t *old)
+{
+    if (ok) {
+        *ok = g_retx_ok;
+    }
+    if (miss) {
+        *miss = g_retx_miss;
+    }
+    if (future) {
+        *future = g_retx_future;
+    }
+    if (old) {
+        *old = g_retx_old;
+    }
+}
+
+void rtc_link_retx_stats_alt(uint32_t *limited, uint32_t *nofind, uint32_t *backmax)
+{
+    if (limited) {
+        *limited = g_retx_limited;
+    }
+    if (nofind) {
+        *nofind = g_retx_nofind;
+    }
+    if (backmax) {
+        *backmax = g_retx_backmax;
+    }
+}
+
+/* 设备实际发出的帧数/RTP 包数 (不含重传)。用于与浏览器 framesReceived /
+ * packetsReceived 对账: 两边一致 = 空口没丢; 设备多 = 包在空中没了。 */
+void rtc_link_tx_counters(uint32_t *frames, uint32_t *pkts)
+{
+    if (frames) {
+        *frames = s_sent_frames;
+    }
+    if (pkts) {
+        *pkts = g_rtp_pkts_sent;
+    }
 }
 
 uint32_t rtc_link_remb_bps(void)

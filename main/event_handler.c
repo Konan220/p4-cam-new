@@ -4,7 +4,10 @@
  */
 #include "config.h"
 #include "esp_timer.h"
+#include "esp_netif.h"
 #include "mqtt_signal.h"
+#include "v4l2_m2m.h"
+#include "wifi.h"
 
 // ============ BLE 事件 ============
 void ble_event_handler(ble_event_t *event) {
@@ -52,6 +55,39 @@ void mqtt_event_handler_cb(const mqtt_client_event_t *event) {
             cJSON_AddStringToObject(json, "name", ble_get_device_name());
             cJSON_AddStringToObject(json, "deviceid", device_id);
             cJSON_AddStringToObject(json, "timezone", sync_time_get_timezone("CST-8"));
+            /* B1.2 契约字段 (与参考文档同名, 便于同一套 APP/运维脚本解析):
+             * 只新增, 不改动上面已有的 version/device/name/deviceid。 */
+            cJSON_AddStringToObject(json, "device_no", device_id);
+            cJSON_AddStringToObject(json, "model", DEVICE_TYPE);
+            cJSON_AddStringToObject(json, "chip", "esp32p4");
+            cJSON_AddStringToObject(json, "firmware", FIRMWARE_VERSION);
+            {
+                esp_netif_t *nif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+                esp_netif_ip_info_t ipi;
+                if (nif != NULL && esp_netif_get_ip_info(nif, &ipi) == ESP_OK && ipi.ip.addr != 0) {
+                    char ips[20];
+                    snprintf(ips, sizeof(ips), IPSTR, IP2STR(&ipi.ip));
+                    cJSON_AddStringToObject(json, "ip", ips);
+                }
+                uint8_t mac[6];
+                if (wifi_get_sta_mac(mac)) {
+                    char ms[20];
+                    snprintf(ms, sizeof(ms), "%02X%02X%02X%02X%02X%02X",
+                             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+                    cJSON_AddStringToObject(json, "mac", ms);
+                }
+            }
+            cJSON_AddNumberToObject(json, "width", M2M_WIDTH);
+            cJSON_AddNumberToObject(json, "height", M2M_HEIGHT);
+            cJSON_AddNumberToObject(json, "fps", M2M_FPS);
+            {
+                int br = v4l2_m2m_get_bitrate();
+                if (br > 0) {
+                    cJSON_AddNumberToObject(json, "bitrate", br);
+                }
+            }
+            cJSON_AddStringToObject(json, "video_codec", "H264");
+            cJSON_AddStringToObject(json, "transport", "webrtc-dtls-srtp");
             char *js = cJSON_Print(json);
             char evt_topic[96];
             snprintf(evt_topic, sizeof(evt_topic), "device/%s/event", device_id);

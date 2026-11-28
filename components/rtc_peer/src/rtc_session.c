@@ -68,15 +68,22 @@ uint32_t g_turn_rx[4] = {0};
  * ⚠️ CPU: 原先全忙等 11×1.5ms = 16.5ms/帧 ≈ 41% 单核。
  *    改为 sleep(1 tick) + 500us 忙等: 需 CONFIG_FREERTOS_HZ=1000 (1 tick = 1ms),
  *    忙等降到 5.5ms/帧 ≈ 14%, 总间隔仍为 1.5ms 不变。 */
-#define RTC_RTP_PACING_US      1200
-/* ⚠️ 上面那条「实测 700us 更差」的结论适用于**中继 1M 通道**。
- * 但 1200us 是按下「一帧 11 个分片」设计的（15KB 帧 = 13ms，远低于 40ms）。
- * 动态场景实测单帧会冲到 50KB = 37 个分片 -> 37 x 1200us = 44ms > 40ms 帧间隔，
- * 发送永远追不上编码 -> FRAME_Q 堆积 -> drop_queue=403（静态时 13KB 只需 12ms，
- * 所以「静态稳、动态掉」）。
- * P2P 直连实测 2.6Mbps、WiFi 余量充足，800us/包 = 13.6Mbps 瞬时完全能承接；
- * 中继仍用 1200us（TURN 1M 通道承不住突发）。 */
+#define RTC_RTP_PACING_US      2900
+/* ⚠️ 2026-11-27 架构对齐: 上面这些值以前是 1200/900us —— 那等于对 1360B 的包按
+ * 9~12Mbps 瞬时灌给 C5, 是目标码率的 6 倍。C5 的发射队列看不见 (esp_hosted 把
+ * ENOBUFS 吞掉了), 灌满就静默丢包, 实测 1 分钟丢 28~222 个包且 P4 侧 enobufs=0。
+ * V821 的做法是 pacing = 3× 当前码率 (他们 2.4G 跑 2 小时丢包不到 10 次), 对应:
+ *   中继 1.25M -> 3.75M -> 1360B/2.9ms   直连 2M -> 6M -> 1400B/1.8ms
+ * 单帧仍远快于 40ms 帧预算 (10KB 帧 = 7 包 × 1.8ms = 13ms)。 */
+/* ⚠️ 2026-11-28: 直连回收 1800 -> 900us。原因不是"链路吃不下", 而是**帧重组超时**:
+ * 逐包 1.8ms × 7 包 = 12.6ms 才把一帧发完, 帧尾包晚到就被 Chrome 的帧重组器
+ * 丢弃（包后来靠 NACK 补到了, 所以 packetsLost 很低, 但 framesReceived 只有
+ * 20~21fps, 设备明明发 25fps）。900us 把单帧发送时间压到 ~6ms。
+ * 前提: pacing 已按 tick 粒度正确实现(忙等), 不会再退化成 10ms 突发。
+ * 中继仍用原来的 2900us（TURN 通道余量小）。 */
 #define RTC_RTP_PACING_P2P_US   900
+/* 旧值 900us (≈12Mbps) 已废弃: P2P 直连时 C5 的 TX 队列扛不住 6× 码率的瞬时突发,
+ * 且 esp_hosted 吞掉了 ENOBUFS, 上层完全看不到, 表现为"设备零丢弃但浏览器丢包"。 */
 /* ⚠️ 1500 -> 1200us: RTP_MTU 已提到 1360, 单包字量增大后同样的字节率需要更少包。
  * 5Mbps = 625KB/s / 1360B = 460 包/s; 1200us 上限 833 包/s -> 占 55%, 留足余量。
  * 若仍用 1500us, 5Mbps 就要 690ms/s (69%), 一遇突发就积压。 */
@@ -113,6 +120,7 @@ struct rtc_session {
     char remote_setup[16];
 
     rtc_rtp_hdr_t vhdr;
+    uint32_t last_vts;      /* 上一个发出的视频 RTP 时间戳 (保证严格单调) */
     rtc_rtp_hdr_t ahdr;
     uint32_t audio_ssrc;
     uint64_t t0_ms;
@@ -144,6 +152,7 @@ struct rtc_session {
     rtc_turn_ctx_t     turn;
     int64_t            turn_last_ms;
     int                turn_tries;
+    int                turn_437_retry;  /* 本会话 437 连续次数 (防 401/437 死循环) */
     int                turn_inited;
     /* 新会话的第一次 Allocate **强制无鉴权** (见 turn_alloc_begin): 跨会话缓存的
      * nonce 在公网 TURN 上会被当成「旧分配复用」回 437 或被静默丢弃, 实测会变成
@@ -183,6 +192,127 @@ static void set_state(rtc_session_t *s, rtc_session_state_t st)
     ESP_LOGI(TAG, "state -> %d", (int)st);
     if (s->cfg.on_state) {
         s->cfg.on_state(st, s->cfg.ctx);
+    }
+}
+
+/* ==================== 跨会话 TURN 预热 (relay 首帧) ====================
+ * relay 首帧里的 3 个 RTT —— 无鉴权 Allocate→401、鉴权 Allocate、CreatePermission
+ * —— 前两个只在"本会话还没有分配"时才需要。RFC 5766 把分配绑在 5 元组上, 所以要
+ * 复用分配就必须连 socket 一起留下: bye/重建时不再发 lifetime=0, 而是把 fd + 分配
+ * + relay 地址寄存到这里, 下一个会话直接收养 —— offer 立刻带 relay 候选, 也不再
+ * Allocate。保活由独立任务用同一 fd 每 TURN_REFRESH_MS 发一次 Refresh。
+ * 失效路径: 超过 TURN_WARM_MAX_MS 没人用、TURN 服务器/账号变了、或服务器回
+ * 437/438 —— 收养方把状态置回 IDLE, 完全走原有 Allocate 流程, 行为与优化前一致。
+ * 预期收益: 中继建连省 ~2 个 TURN RTT (公网 TURN 实测 RTT ~200ms)。 */
+#define TURN_WARM_MAX_MS     (9 * 60 * 1000)  /* Allocate lifetime=600s, 9 分钟闲置即释放 */
+#define TURN_WARM_TICK_MS    5000
+/* ⚠️ 默认关闭 (2026-11-27 实机): 公网 iotturn 对「同一 5 元组换会话复用旧分配」会回
+ * 437 (Allocation Mismatch), 与既有 437 重试逻辑叠加后陷入 401/437 死循环, 中继永远
+ * 连不上。要重新启用, 必须先做「收养前用 Refresh 探活、失败就释放并重新 Allocate」
+ * 的握手, 再把这个开关打开。 */
+#define RTC_TURN_WARM_REUSE  0
+
+typedef struct {
+    int            used;       /* 1 = 有闲置分配可被收养 */
+    int            fd;         /* 闲置分配的 socket (与分配同一 5 元组) */
+    int64_t        parked_ms;  /* 最近一次有主/续期的时刻 */
+    rtc_turn_ctx_t turn;       /* server/user/pass/realm/nonce + relayed 地址 */
+} turn_warm_t;
+
+static turn_warm_t       s_warm;
+static SemaphoreHandle_t s_warm_mtx;
+static bool              s_warm_keeper_on;
+
+static void turn_warm_lock(void)
+{
+    if (s_warm_mtx == NULL) {
+        s_warm_mtx = xSemaphoreCreateMutex();
+    }
+    if (s_warm_mtx != NULL) {
+        xSemaphoreTake(s_warm_mtx, portMAX_DELAY);
+    }
+}
+
+static void turn_warm_unlock(void)
+{
+    if (s_warm_mtx != NULL) {
+        xSemaphoreGive(s_warm_mtx);
+    }
+}
+
+/* 发一个 TURN 控制报文到服务器 (闲置分配没有 session, 直接 sendto) */
+static int turn_warm_send_locked(const uint8_t *buf, int len)
+{
+    if (s_warm.fd < 0 || s_warm.turn.server[0] == 0) {
+        return -1;
+    }
+    struct sockaddr_in srv;
+    memset(&srv, 0, sizeof(srv));
+    srv.sin_family = AF_INET;
+    srv.sin_port = htons(s_warm.turn.port);
+    srv.sin_addr.s_addr = inet_addr(s_warm.turn.server);
+    if (srv.sin_addr.s_addr == INADDR_NONE) {
+        struct hostent *he = gethostbyname(s_warm.turn.server);
+        if (he == NULL || he->h_addr_list[0] == NULL) {
+            return -1;
+        }
+        memcpy(&srv.sin_addr, he->h_addr_list[0], 4);
+    }
+    for (int i = 0; i < 3; i++) {
+        int n = (int)sendto(s_warm.fd, buf, (size_t)len, 0,
+                            (struct sockaddr *)&srv, sizeof(srv));
+        if (n == len) {
+            return 0;
+        }
+        esp_rom_delay_us(2000);
+    }
+    return -1;
+}
+
+/* 释放并清空闲置分配 (调用方持锁) */
+static void turn_warm_drop_locked(void)
+{
+    if (!s_warm.used) {
+        return;
+    }
+    uint8_t rb[512];
+    int rn = 0;
+    if (rtc_turn_refresh_request(&s_warm.turn, 0, rb, sizeof(rb), &rn) == 0 && rn > 0) {
+        turn_warm_send_locked(rb, rn);
+    }
+    if (s_warm.fd >= 0) {
+        close(s_warm.fd);
+    }
+    memset(&s_warm, 0, sizeof(s_warm));
+    s_warm.fd = -1;
+}
+
+static void turn_warm_keeper(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(TURN_WARM_TICK_MS));
+        turn_warm_lock();
+        if (s_warm.used) {
+            int64_t now = now_ms();
+            if (now - s_warm.parked_ms > TURN_WARM_MAX_MS) {
+                ESP_LOGI(TAG, "TURN warm expired, release");
+                turn_warm_drop_locked();
+            } else if (now - s_warm.parked_ms >= TURN_REFRESH_MS) {
+                uint8_t rb[512];
+                int rn = 0;
+                if (rtc_turn_refresh_request(&s_warm.turn, 600, rb, sizeof(rb), &rn) == 0 && rn > 0 &&
+                    turn_warm_send_locked(rb, rn) == 0) {
+                    s_warm.parked_ms = now;
+                    ESP_LOGI(TAG, "TURN warm Refresh ok (relay %s:%u)",
+                             s_warm.turn.relay_ip, s_warm.turn.relay_port);
+                } else {
+                    ESP_LOGW(TAG, "TURN warm Refresh failed, drop");
+                    turn_warm_drop_locked();
+                }
+            }
+        }
+        turn_warm_unlock();
     }
 }
 
@@ -300,6 +430,85 @@ static void ice_add_relay_local(rtc_session_t *s, const char *ip, uint16_t port)
     }
     ESP_LOGI(TAG, "relay local %s:%u added, local=%d remote=%d pairs=%d",
              ip, port, (int)s->ice.n_local, nr, s->ice.n_pairs);
+}
+
+/* 尝试收养闲置的 TURN 分配 (fd + 分配 + relay 地址)。成功时:
+ *   s->fd / s->local_port / s->turn / s->turn_state 已就绪, 调用方跳过 socket 创建;
+ * relay 候选由调用方在 checklist 初始化后补入 (见 rtc_session_create)。
+ * 返回 1 = 收养成功 (后续无需 Allocate)。 */
+static int turn_warm_take(rtc_session_t *s)
+{
+    if (!RTC_TURN_WARM_REUSE) {
+        return 0;
+    }
+    if (!s->turn_on || s->cfg.turn_server == NULL || s->cfg.turn_server[0] == 0) {
+        return 0;
+    }
+    int ok = 0;
+    turn_warm_lock();
+    if (s_warm.used && s_warm.fd >= 0 &&
+        strcmp(s_warm.turn.server, s->cfg.turn_server) == 0 &&
+        s_warm.turn.port == (uint16_t)s->cfg.turn_port) {
+        struct sockaddr_in a;
+        socklen_t al = sizeof(a);
+        memset(&a, 0, sizeof(a));
+        if (getsockname(s_warm.fd, (struct sockaddr *)&a, &al) == 0) {
+            s->fd = s_warm.fd;
+            s->local_port = ntohs(a.sin_port);
+            s->turn = s_warm.turn;
+            s->turn_state = TURN_STATE_ALLOCATED;
+            s->turn_force_unauth = 0;   /* 分配已存在, 不需要 401 往返 */
+            s->turn_alloc_ok_ms = now_ms();
+            s->turn_perm_ms = 0;        /* 新 peer 必须重发 CreatePermission */
+            s->turn_peer_ip[0] = 0;
+            s->turn_chan = 0;
+            s->turn_tries = 0;
+            memset(&s_warm, 0, sizeof(s_warm));   /* 所有权转移给会话 */
+            s_warm.fd = -1;
+            ok = 1;
+        } else {
+            ESP_LOGW(TAG, "TURN warm fd unusable, drop");
+            turn_warm_drop_locked();
+        }
+    }
+    turn_warm_unlock();
+    if (ok) {
+        ESP_LOGI(TAG, "TURN warm adopted relay=%s:%u port=%u (skip Allocate)",
+                 s->turn.relay_ip, s->turn.relay_port, (unsigned)s->local_port);
+    }
+    return ok;
+}
+
+/* 把本会话的 TURN 分配寄存为闲置预热项 (不释放 allocation、不关 fd)。
+ * 返回 1 = 已寄存 (调用方不得再 close 该 fd); 0 = 未寄存, 走原有释放流程。 */
+static int turn_warm_park(rtc_session_t *s)
+{
+    if (!RTC_TURN_WARM_REUSE) {
+        return 0;
+    }
+    if (!s->turn_on || s->fd < 0 || s->turn.relay_ip[0] == 0) {
+        return 0;
+    }
+    turn_warm_lock();
+    if (s_warm.used) {
+        turn_warm_unlock();
+        return 0;   /* 已有闲置分配: 本会话照旧释放, 避免堆两条分配 */
+    }
+    memset(&s_warm, 0, sizeof(s_warm));
+    s_warm.fd = s->fd;
+    s_warm.used = 1;
+    s_warm.parked_ms = now_ms();
+    s_warm.turn = s->turn;
+    s_warm.turn.port = (uint16_t)s->cfg.turn_port;
+    snprintf(s_warm.turn.server, sizeof(s_warm.turn.server), "%s", s->cfg.turn_server);
+    if (!s_warm_keeper_on) {
+        s_warm_keeper_on = (xTaskCreatePinnedToCore(turn_warm_keeper, "turn_warm", 4096,
+                                                    NULL, 3, NULL, 0) == pdPASS);
+    }
+    ESP_LOGI(TAG, "TURN warm parked relay=%s:%u fd=%d (下次建连省 2 RTT)",
+             s_warm.turn.relay_ip, s_warm.turn.relay_port, s_warm.fd);
+    turn_warm_unlock();
+    return 1;
 }
 
 /* 对 peer 建立 permission + ChannelBind (幂等, 目标变化时重建) */
@@ -431,17 +640,31 @@ static void send_raw_to(rtc_session_t *s, const uint8_t *buf, int len,
          * 实测会话初期 sendto 会返回 EIO(errno=5)/ENOBUFS(errno=105),
          * 旧实现只计数 -> STUN 请求被丢掉 -> 该 pair 永远拿不到响应 ->
          * 「checklist 启动了却没有 pair OK」-> 浏览器 ICE 停在 checking。
-         * 重试 3 次 x 2ms (最多 6ms), 对 40ms 帧预算无影响。 */
+         *
+         * ⚠️⚠️ 2026-11-28 必须用 MSG_DONTWAIT 发送:
+         *   阻塞式 sendto 在 lwIP/esp_hosted 的发送队列满时会**一直等**到有空位。
+         *   实测发送任务因此每 30s 出现一次 98~141ms 的停顿 (VID 30s 的 gapmax),
+         *   停顿期间编码器还在出帧 -> 队列积压 -> 恢复后 3~4 帧连着灌进空口 ->
+         *   后到的帧超过 Chrome 的抖动缓冲截止时间被整帧丢弃。症状极具误导性:
+         *   设备侧 750 帧/30s 满帧、0 丢弃, 浏览器只有 21fps 且 packetsLost≈0。
+         *   改成非阻塞 + 最多 4ms 忙等重试: 队列空就立刻发, 满就在 4ms 内重试,
+         *   仍失败就丢这一包 (计入 g_rtp_pkt_drop, 由 NACK/IDR 恢复)。
+         *   宁丢一包, 不要停 140ms —— 后者一次就要废掉 3~4 帧。 */
         int r = -1;
-        for (int attempt = 0; attempt < 3; attempt++) {
-            r = sendto(s->fd, buf, (size_t)len, 0, (const struct sockaddr *)to, sizeof(*to));
+#ifndef MSG_DONTWAIT
+#define MSG_DONTWAIT 0x40
+#endif
+        for (int attempt = 0; attempt < 5; attempt++) {
+            r = sendto(s->fd, buf, (size_t)len,
+                       MSG_DONTWAIT, (const struct sockaddr *)to, sizeof(*to));
             if (r >= 0) {
                 break;
             }
             int e = errno;
             if (e == EAGAIN || e == EWOULDBLOCK || e == ENOBUFS || e == EIO) {
-                if (attempt < 2) {
-                    vTaskDelay(pdMS_TO_TICKS(2));
+                if (attempt < 4) {
+                    /* HZ=100 时 vTaskDelay(1 tick)=10ms 太粗, 这里用忙等 */
+                    esp_rom_delay_us(1000);
                     continue;
                 }
             } else {
@@ -489,10 +712,11 @@ static int peer_addr(rtc_session_t *s, struct sockaddr_in *out)
 static bool ipv4_is_private(uint32_t s_addr)
 {
     const uint8_t *o = (const uint8_t *)&s_addr;   /* 网络字节序, o[0..1] 即前两个 octet */
+    /* ⚠️ 100.64.0.0/10 (CGNAT) 不算 private: 那是运营商 NAT 后的地址, 对端实际在
+     * WAN 上, MTU 必须按 RTP_MTU_WAN(1200) 走, 否则会撞运营商链路 MTU 分片。 */
     return o[0] == 10 ||
            (o[0] == 192 && o[1] == 168) ||
-           (o[0] == 172 && o[1] >= 16 && o[1] <= 31) ||
-           (o[0] == 100 && o[1] >= 64 && o[1] <= 127);
+           (o[0] == 172 && o[1] >= 16 && o[1] <= 31);
 }
 
 static int rtp_mtu_for(rtc_session_t *s)
@@ -573,39 +797,54 @@ rtc_session_t *rtc_session_create(const rtc_session_cfg_t *cfg)
     s->vhdr.seq = (uint16_t)esp_random();
     s->ahdr.seq = (uint16_t)esp_random();
 
-    /* UDP socket */
-    s->fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    if (s->fd < 0) {
-        ESP_LOGE(TAG, "socket failed");
-        free(s);
-        return NULL;
+    /* 跨会话 TURN 预热: 上一个会话留下的 socket + allocation 直接收养,
+     * 省掉本会话的 Allocate (公网 TURN 约 2 个 RTT), 并让 offer 立刻能带 relay 候选。 */
+    int warm_ok = turn_warm_take(s);
+    if (!warm_ok) {
+        /* UDP socket */
+        s->fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (s->fd < 0) {
+            ESP_LOGE(TAG, "socket failed");
+            free(s);
+            return NULL;
+        }
+        int rcv = 256 * 1024;
+        setsockopt(s->fd, SOL_SOCKET, SO_RCVBUF, &rcv, sizeof(rcv));
+        /* ⚠️ 发送缓冲必须小: 128KB 在 2Mbps 下等于 0.5s 的隐形排队, 队列满时
+         * 阻塞式 sendto 会把发送任务按住上百毫秒 (实测 gapmax 98~141ms), 之后
+         * 集中爆发发货 —— 这是浏览器「收帧率只有 21fps 但丢包率≈0」的真正原因。
+         * 32KB ≈ 23 包 ≈ 130ms@2Mbps, 配合 MSG_DONTWAIT 让背压立刻可见。 */
+        int snd = 32 * 1024;
+        setsockopt(s->fd, SOL_SOCKET, SO_SNDBUF, &snd, sizeof(snd));
+        struct sockaddr_in a;
+        memset(&a, 0, sizeof(a));
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = htonl(INADDR_ANY);
+        a.sin_port = 0;
+        if (bind(s->fd, (struct sockaddr *)&a, sizeof(a)) < 0) {
+            ESP_LOGE(TAG, "bind failed errno=%d", errno);
+            close(s->fd);
+            free(s);
+            return NULL;
+        }
+        socklen_t al = sizeof(a);
+        getsockname(s->fd, (struct sockaddr *)&a, &al);
+        s->local_port = ntohs(a.sin_port);
     }
-    int rcv = 256 * 1024;
-    setsockopt(s->fd, SOL_SOCKET, SO_RCVBUF, &rcv, sizeof(rcv));
-    int snd = 128 * 1024;
-    setsockopt(s->fd, SOL_SOCKET, SO_SNDBUF, &snd, sizeof(snd));
     /* ⚠️ 必须非阻塞: 同步 sendto 在 WiFi 拥塞时阻塞会卡死调用方 (_media_send 线程),
-     * 进而导致 V4L2 M2M 编码器输出 buffer 耗尽 -> get_frame() 永久阻塞 -> 媒体线程死锁. */
+     * 进而导致 V4L2 M2M 编码器输出 buffer 耗尽 -> get_frame() 永久阻塞 -> 媒体线程死锁.
+     * 收养来的 fd 创建时已设过, 这里再设一次是幂等的。 */
     {
         int flags = fcntl(s->fd, F_GETFL, 0);
         if (flags >= 0) {
             fcntl(s->fd, F_SETFL, flags | O_NONBLOCK);
         }
     }
-    struct sockaddr_in a;
-    memset(&a, 0, sizeof(a));
-    a.sin_family = AF_INET;
-    a.sin_addr.s_addr = htonl(INADDR_ANY);
-    a.sin_port = 0;
-    if (bind(s->fd, (struct sockaddr *)&a, sizeof(a)) < 0) {
-        ESP_LOGE(TAG, "bind failed errno=%d", errno);
-        close(s->fd);
-        free(s);
-        return NULL;
+    if (warm_ok) {
+        /* 补齐 TURN 服务器地址与凭据 (上一会话已解析过, 这里是缓存命中, 不走 DNS)。
+         * 否则首 tick 前 turn_srv 为 0, TURN 服务器的控制/数据包会被当成对端包丢弃。 */
+        turn_resolve_cached(s);
     }
-    socklen_t al = sizeof(a);
-    getsockname(s->fd, (struct sockaddr *)&a, &al);
-    s->local_port = ntohs(a.sin_port);
 
     /* 本地 IP */
     esp_netif_t *netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
@@ -630,6 +869,11 @@ rtc_session_t *rtc_session_create(const rtc_session_cfg_t *cfg)
     rtc_ice_checklist_init(&s->ice, ufrag, pwd, true,
                            ((uint64_t)esp_random() << 32) | esp_random());
     rtc_ice_checklist_add_local(&s->ice, s->local_ip, s->local_port, RTC_CAND_HOST);
+    if (warm_ok && s->turn.relay_ip[0] != 0) {
+        /* 收养的分配: relay 候选直接进 offer (不再依赖 trickle, 也不会有
+         * "offer 缺 relay → 重协商" 那 600ms)。候选消息由 offer 的 SDP 承载。 */
+        ice_add_relay_local(s, s->turn.relay_ip, s->turn.relay_port);
+    }
 
     s->dtls = rtc_dtls_create();
     if (s->dtls == NULL || rtc_dtls_init(s->dtls) != 0) {
@@ -656,18 +900,26 @@ void rtc_session_destroy(rtc_session_t *s)
      * 一直挂着。用户来回切 P2P/中继时, 服务端会累积多条分配 (老会话的 + 新会话的
      * + 浏览器的), 一旦撞上 iotturn 的配额, 新 Allocate 被拒 -> 表现为
      * 「P2P 播放很久后切中继连不上」。发两次因为 UDP 可能丢。 */
+    int keep_fd = 0;
     if (s->turn_state == TURN_STATE_ALLOCATED && s->fd >= 0) {
-        uint8_t rb[512];
-        int rn = 0;
-        if (rtc_turn_refresh_request(&s->turn, 0, rb, sizeof(rb), &rn) == 0 && rn > 0) {
-            turn_send_ctl(s, rb, rn);
-            turn_send_ctl(s, rb, rn);
-            ESP_LOGI(TAG, "TURN release (lifetime=0) sent");
+        /* 优先把 fd + 分配寄存成跨会话预热项: 下个会话直接收养, 省掉 Allocate 的
+         * 2 个 RTT, offer 也能立刻带 relay 候选。只有"已有闲置分配"时才走原来的
+         * lifetime=0 释放路径 —— 同一时刻最多寄存器一条分配, 免得撞 iotturn 配额。 */
+        if (turn_warm_park(s)) {
+            keep_fd = 1;
+        } else {
+            uint8_t rb[512];
+            int rn = 0;
+            if (rtc_turn_refresh_request(&s->turn, 0, rb, sizeof(rb), &rn) == 0 && rn > 0) {
+                turn_send_ctl(s, rb, rn);
+                turn_send_ctl(s, rb, rn);
+                ESP_LOGI(TAG, "TURN release (lifetime=0) sent");
+            }
         }
         s->turn_state = TURN_STATE_IDLE;
     }
     rtc_dtls_destroy(s->dtls);
-    if (s->fd >= 0) {
+    if (s->fd >= 0 && !keep_fd) {
         close(s->fd);
     }
     free(s);
@@ -708,25 +960,13 @@ int rtc_session_build_offer(rtc_session_t *s, char *buf, int cap, int *out_len)
         "o=- %u 2 IN IP4 127.0.0.1\r\n"
         "s=-\r\n"
         "t=0 0\r\n"
-        "a=group:BUNDLE 0 1\r\n"
+        /* ⚠️ 纯视频会话 (产品决策: 不做双向对讲, 2026-11-28 在此彻底移除音频)。
+         * 原实现无条件塞了一条 opus 音频 m-line + audio SSRC, 与
+         * webrtc_app 里 audio_dir=NONE 的配置互相矛盾: SDP 里承诺了音频却从不发,
+         * 浏览器白建一路接收器/一个 BUNDLE 子流, 还多占一份抖动缓冲与统计。
+         * 现在 BUNDLE 只有一路, mid 用 0。 */
+        "a=group:BUNDLE 0\r\n"
         "a=msid-semantic: WMS\r\n"
-        "m=audio 9 UDP/TLS/RTP/SAVPF %d\r\n"
-        "c=IN IP4 0.0.0.0\r\n"
-        "a=rtcp:9 IN IP4 0.0.0.0\r\n"
-        "a=ice-ufrag:%s\r\n"
-        "a=ice-pwd:%s\r\n"
-        "a=ice-options:trickle\r\n"
-        "a=fingerprint:sha-256 %s\r\n"
-        "a=setup:actpass\r\n"
-        "a=mid:0\r\n"
-        "a=sendrecv\r\n"
-        "a=rtcp-mux\r\n"
-        "a=rtpmap:%d opus/48000/2\r\n"
-        "a=rtcp-fb:%d nack\r\n"
-        "a=msid:cam mic\r\n"
-        "a=ssrc:%u cname:rtc-peer\r\n"
-        "a=ssrc:%u msid:cam mic\r\n"
-        "%s"
         "m=video 9 UDP/TLS/RTP/SAVPF %d\r\n"
         "c=IN IP4 0.0.0.0\r\n"
         "a=rtcp:9 IN IP4 0.0.0.0\r\n"
@@ -735,25 +975,28 @@ int rtc_session_build_offer(rtc_session_t *s, char *buf, int cap, int *out_len)
         "a=ice-options:trickle\r\n"
         "a=fingerprint:sha-256 %s\r\n"
         "a=setup:actpass\r\n"
-        "a=mid:1\r\n"
-        "a=sendrecv\r\n"
+        "a=mid:0\r\n"
+        /* 设备只发不收 (video_dir=SEND_ONLY): sendrecv 会让浏览器以为设备在听,
+         * 也可能让某些实现回送媒体。标准写法是 sendonly。 */
+        "a=sendonly\r\n"
         "a=rtcp-mux\r\n"
         "a=rtpmap:%d H264/90000\r\n"
         "a=rtcp-fb:%d nack\r\n"
         "a=rtcp-fb:%d nack pli\r\n"
-        "a=fmtp:%d level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f\r\n"
+        /* goog-remb: 浏览器只有在 offer 里看到它才会发 REMB 带宽估计。
+         * 少了这一行, 接收端反馈通道等于不存在 (ABR 只能瞎猜)。 */
+        "a=rtcp-fb:%d goog-remb\r\n"
+        /* profile-level-id 必须 4.0 (42e028): 1080p25 = 8160 MBs / 204000 MB/s 已超
+         * Level 3.1 (3600 MBs / 108000 MB/s)。Safari/iOS 会按 level 校验。 */
+        "a=fmtp:%d level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e028\r\n"
         "a=msid:cam video\r\n"
         "a=ssrc:%u cname:rtc-peer\r\n"
         "a=ssrc:%u msid:cam video\r\n"
         "%s",
         (unsigned)esp_random(),
-        s->cfg.audio_pt,
-        s->ice.local_ufrag, s->ice.local_pwd, fp,
-        s->cfg.audio_pt, s->cfg.audio_pt,
-        (unsigned)s->audio_ssrc, (unsigned)s->audio_ssrc, cands,
         s->cfg.video_pt,
         s->ice.local_ufrag, s->ice.local_pwd, fp,
-        s->cfg.video_pt, s->cfg.video_pt, s->cfg.video_pt, s->cfg.video_pt,
+        s->cfg.video_pt, s->cfg.video_pt, s->cfg.video_pt, s->cfg.video_pt, s->cfg.video_pt,
         (unsigned)s->video_ssrc, (unsigned)s->video_ssrc, cands);
     if (n < 0 || n >= cap) {
         return -2;
@@ -876,7 +1119,7 @@ int rtc_session_apply_answer(rtc_session_t *s, const char *sdp)
  * 浏览器只能干等下一个自然 GOP (I_PERIOD=100 ≈ 4s), 表现为「每 9s 卡 2~3s、
  * fps 序列 25,25,3,0,0,42」。1536 槽 → 1.73 秒历史。
  * 代价 1536 x (1600+28) ≈ 2.48MB PSRAM (总量 32MB, CAP_BUF 占 12.4MB, 充足)。 */
-#define RTC_RETX_SLOTS  1536
+#define RTC_RETX_SLOTS  640
 /* ⚠️ 192 -> 384: 缓存历史深度 = SLOTS / 包速。视频 250 包/s + 音频 50 包/s ≈ 300 包/s,
  * 192 槽只有 0.64s; 中继模式 RTT 78ms、浏览器 NACK 可能经 TURN 再绕一圈,
  * 实测 rtxOk=715 / rtxMiss=990 (命中率仅 42%)。384 槽 → 1.28s 历史,
@@ -913,13 +1156,24 @@ static SemaphoreHandle_t s_retx_mtx = NULL;
  * 持续发 PLI(实测每 2.5s 一次、每次 31KB IDR，白耗 13% 带宽)。
  * 故按 rtc_session_is_relay() 分档: 中继 50, 直连 150。 */
 #define RETX_MAX_PER_SEC      50
-#define RETX_MAX_PER_SEC_P2P  150
+#define RETX_MAX_PER_SEC_P2P  400
 static int64_t s_retx_win_ms = 0;
 static int     s_retx_win_cnt = 0;
 uint32_t g_retx_ok = 0;                  /* 成功重传包数 */
 uint32_t g_retx_miss = 0;                /* 未命中(超出缓存窗口) */
 uint32_t g_retx_stored = 0;              /* 已存入缓存的视频包数 */
 uint32_t g_retx_last = 0;                /* 最后存入的 seq */
+/* miss 归因: limited = 被令牌桶挡掉; nofind = 缓存里确实找不到。
+ * backmax = 找不到时"落后最后入队 seq 多少个包"的累计最大值 —— 只有它远小于
+ * RTC_RETX_SLOTS 才能证明缓存深度不是瓶颈。 */
+uint32_t g_retx_limited = 0;
+uint32_t g_retx_nofind = 0;
+uint32_t g_retx_backmax = 0;
+/* NACK 诊断: 请求的 seq 比最后发出的还新 (future) 或已滑出缓存 (old)。
+ * future>0 直接说明我们发出去的 seq 有断档 (浏览器在要一个从未存在的包);
+ * old 为主则说明缓存太浅 / 浏览器 NACK 太晚。 */
+uint32_t g_retx_future = 0;
+uint32_t g_retx_old = 0;
 uint32_t g_retx_req = 0;                 /* 最后一次 NACK 请求的 seq */
 uint32_t g_retx_ssrc = 0;                /* 最后一次 NACK 的 media SSRC */
 
@@ -993,7 +1247,12 @@ static void retx_send(rtc_session_t *s, uint32_t ssrc, uint16_t seq)
     /* ⚠️ 重传限速（令牌桶）: 缓存加深后命中率从 42% 升到 74%, 但重传量也跟着放大到
      * 118 包/s ≈ 1.28Mbps —— 中继通道只有 1M, 重传直接把带宽撑爆 ⇒
      * 丢包 7.7/s、解码率跌到 85.7%、PLI 11.9 次/s 的恶性循环。
-     * 限到 50 包/s(≈680kbps) 后, 重传只做“有效修补”而不与主码流抢带宽。 */
+     * 限到 50 包/s(≈680kbps) 后, 重传只做“有效修补”而不与主码流抢带宽。
+     * ⚠️ 但 150 对 P2P 还是偏紧: NACK 是突发来的 (一次 RTCP 可点 16 个 seq, 抖动尖峰
+     * 里一秒能来十几条), 撞上限的请求被直接丢掉 -> 浏览器收不到 -> 反手发 PLI ->
+     * 我们出一个 40KB IDR (在 2M 链路上占 176ms 空口) -> 抖动更大 -> NACK 更多。
+     * P2P 直连 REMB 实测 3.3~4.3M、主码流只用 2M, 提到 400 有充分余量;
+     * 真正的限流由"缓存命中"和"链路本身"兜住, 不需要令牌桶这么保守。 */
     int64_t now = now_ms();
     if (now - s_retx_win_ms >= 1000) {
         s_retx_win_ms = now;
@@ -1001,12 +1260,19 @@ static void retx_send(rtc_session_t *s, uint32_t ssrc, uint16_t seq)
     }
     int limit = rtc_session_is_relay(s) ? RETX_MAX_PER_SEC : RETX_MAX_PER_SEC_P2P;
     if (s_retx_win_cnt >= limit) {
-        g_retx_miss++;   /* 计入 miss 便于观察被限流丢弃的请求量 */
+        g_retx_miss++;
+        g_retx_limited++;   /* 与"缓存里没有"分开计数: 两者的修法完全不同 */
         return;
     }
     /* ⚠️ 从 head 反向扫描: 环形缓冲里越靠近 head-1 的槽越新, 同一 seq 若被存过
      * 多次(重传后再发送), 反序保证命中最新副本。槽数提到 1536 后正序扫描平均要走
-     * 一半(768 次比较), 反序通常前几十个就命中。 */
+     * 一半(768 次比较), 反序通常前几十个就命中。
+     * ⚠️⚠️ sendto 必须在**释放锁之后**做: send_raw_to 有 MSG_DONTWAIT + 最多 4ms
+     *   忙等重试, 持锁发送会把媒体任务的 retx_store 一起堵住 (一次 NACK 最多 16 包
+     *   = 最长 64ms), 媒体帧因此在帧中途卡顿 -> VID 30s 的 gapmax 涨到 80~90ms。
+     *   这里先把命中的包拷到本地再放锁发送, 拷贝 1.4KB 的代价远小于持锁等待。 */
+    uint8_t pkt_copy[RTC_PKT_MAX];
+    int copy_len = -1;
     xSemaphoreTake(s_retx_mtx, portMAX_DELAY);
     int head = s_retx_head;
     for (int i = 0; i < RTC_RETX_SLOTS; i++) {
@@ -1016,17 +1282,34 @@ static void retx_send(rtc_session_t *s, uint32_t ssrc, uint16_t seq)
         }
         if (s_retx[idx].valid && s_retx[idx].seq == seq && s_retx[idx].ssrc == ssrc) {
             s_retx_win_cnt++;
-            send_to_peer(s, s_retx[idx].data, s_retx[idx].len);
-            g_retx_ok++;
-            xSemaphoreGive(s_retx_mtx);
-            return;
+            copy_len = s_retx[idx].len;
+            if (copy_len > (int)sizeof(pkt_copy)) {
+                copy_len = (int)sizeof(pkt_copy);
+            }
+            memcpy(pkt_copy, s_retx[idx].data, (size_t)copy_len);
+            break;
         }
     }
-    g_retx_miss++;
-    /* 注: 残余 miss 基本都来自音频流(560/1536 槽被音频占用, 音频包小但每秒 50 个,
-     * 环形缓冲里偶尔有单个 seq 被后续包挤掉)。音频缺一个包只是极短静音,
-     * 不影响视频参考链, 实测 45s 连续运行 stalls=0 / fps=25.04。 */
     xSemaphoreGive(s_retx_mtx);
+    if (copy_len > 0) {
+        send_to_peer(s, pkt_copy, copy_len);
+        g_retx_ok++;
+        return;
+    }
+    g_retx_miss++;
+    g_retx_nofind++;
+    /* "落后多少个包": 缓存深度够不够只有这个数能回答 (槽数 / 包速 = 时间深度)。
+     * 只要这个值长期远小于 RTC_RETX_SLOTS, 就说明 miss 不是缓存太浅, 而是这些 seq
+     * 从来没被存过 (或 ssrc 对不上)。 */
+    uint16_t back = (uint16_t)((uint16_t)g_retx_last - seq);
+    if (back > g_retx_backmax) {
+        g_retx_backmax = back;
+    }
+    if ((int16_t)(seq - (uint16_t)g_retx_last) > 0) {
+        g_retx_future++;   /* 要的包比最后发出的还新: 我们的 seq 有断档 */
+    } else {
+        g_retx_old++;      /* 已滑出重传窗口: 浏览器 NACK 太晚 */
+    }
 }
 
 static int send_rtp_raw(rtc_session_t *s, const uint8_t *rtp, int len)
@@ -1074,32 +1357,57 @@ static int send_rtp_raw(rtc_session_t *s, const uint8_t *rtp, int len)
  * ⚠️ 历史: CONFIG_FREERTOS_HZ=100 时 tick=10ms，只能全忙等。 */
 static int s_pace_us = RTC_RTP_PACING_US;   /* 当前每包间隔 (按帧大小自适应, 见 send_video) */
 static int64_t s_pace_due_us;               /* 下一包的目标发送时刻 (esp_timer) */
-static inline void rtc_rtp_pacing_wait(int relay)
+/* ⚠️⚠️ 重传必须用**独立的** pacing 状态: s_pace_due_us/s_pace_us 是文件级静态变量,
+ * 媒体帧在 media_send_task 里发 (rtc_link_send_video), NACK 重传在 session_task 里发
+ * (handle_rtcp)。两者共用一份截止时刻时, session_task 每重传一个包就把 s_pace_due_us
+ * 往前推一个间隔, 媒体任务正在发的这一帧就被迫等这些"借来的"时隙 —— 实测 24KB 的
+ * 普通帧本该 16ms 发完, 实际 49ms, 于是 VID 30s 的 gapmax 又涨到 86ms。
+ * 现在两份状态各自推进, 重传只按自己的节奏发, 不再拖住媒体帧。 */
+static int s_retx_pace_us = RTC_RTP_PACING_US;
+static int64_t s_retx_due_us;
+
+static inline void rtc_pace_wait(int *pace_us, int64_t *due_us)
 {
-    (void)relay;
     int64_t now = esp_timer_get_time();
-    int64_t wait = s_pace_due_us - now;
+    int64_t wait = *due_us - now;
+    /* ⚠️⚠️ 这里必须按 tick 粒度分两条路, 否则 pacing 形同虚设:
+     *   本项目 CONFIG_FREERTOS_HZ=100 -> 1 tick = 10ms。原实现统一用
+     *   vTaskDelay((wait-600)/1000), 对 1.8ms 的等待算出 1 个 tick = 睡 10ms;
+     *   接着后面的包因为「已过期」立刻连发 —— 实际波形是「每 10ms 一个 5 包突发」,
+     *   直接砸进 C5 的 16 个 static TX buffer, 被 MAC 静默丢弃 (esp_hosted 不上报
+     *   ENOBUFS, 上层看到的只有浏览器侧的丢包/NACK)。实测 1 分钟丢 25~222 包。
+     * HZ>=1000 时 tick=1ms, 仍用 vTaskDelay 睡大头 + 忙等补尾, 省 CPU;
+     * HZ=100 时只能全程忙等 —— 代价是每帧 ~9ms 忙等 (25fps 占 22% 单核,
+     * 实测 pc_send 仅 3~4%、IDLE0 97%, 余量充足)。 */
+#if CONFIG_FREERTOS_HZ >= 1000
     if (wait > 1200) {
-        /* 只有「还差 >1.2ms」才让出 CPU。⚠️ 1 tick(1ms) 实际常睡到 1.5~3ms,
-         * 所以只睡到「还差 600us」就转忙等, 剩下的尾巴精确补足 —— 早期版本
-         * 固定按 1000us 记账(s_pace_acc_us), vTaskDelay 的超时被当成 1ms 记,
-         * 于是每包实际间隔被放大 1.5~3 倍: 21KB 的帧(16 包)实测要 57ms 才发完,
-         * 是 40ms 帧预算的 1.4 倍 -> 帧队列永远追不上 -> 中继高码率必丢帧。 */
         vTaskDelay((TickType_t)((wait - 600) / 1000));
         now = esp_timer_get_time();
-        wait = s_pace_due_us - now;
+        wait = *due_us - now;
     }
+#endif
     if (wait > 0) {
         esp_rom_delay_us((uint32_t)wait);
     }
     /* 以「上一包的计划时刻」为基准推进(而非 now): 睡超时会被后续包自动追回,
-     * 帧内平均间隔严格等于 s_pace_us, 抖动不累积。 */
-    s_pace_due_us += s_pace_us;
+     * 帧内平均间隔严格等于 pace_us, 抖动不累积。 */
+    *due_us += *pace_us;
     /* 落后太多(比如被更高优先级任务抢占)时重新对齐, 避免一次性突发补发 */
     now = esp_timer_get_time();
-    if (s_pace_due_us < now - (int64_t)s_pace_us * 4) {
-        s_pace_due_us = now;
+    if (*due_us < now - (int64_t)(*pace_us) * 4) {
+        *due_us = now;
     }
+}
+
+static inline void rtc_rtp_pacing_wait(int relay)
+{
+    (void)relay;
+    rtc_pace_wait(&s_pace_us, &s_pace_due_us);
+}
+
+static inline void rtc_retx_pacing_wait(void)
+{
+    rtc_pace_wait(&s_retx_pace_us, &s_retx_due_us);
 }
 
 static int is_start_code(const uint8_t *p, int remain, int *sc_len)
@@ -1243,27 +1551,39 @@ int rtc_session_send_video(rtc_session_t *s, const uint8_t *nal, int len, uint64
         s->st.drop++;
         return -2;
     }
-    s->vhdr.timestamp = (uint32_t)(((uint64_t)(now_ms() - (int64_t)s->t0_ms) * 90) & 0xFFFFFFFFu);
-    (void)pts_ms;
-    /* 帧内自适应 pacing:
-     * 固定 1200us/包 是按下「一帧 ~11 个分片」设计的; 但动态场景单帧会到 50KB = 37 片
-     * -> 需要 44ms, 超过 40ms 的帧间隔 -> 发送永远追不上编码 -> FRAME_Q 堆积 ->
-     * drop_queue 增长 -> 浏览器端表现为卡顿。
-     * 做法: 按本帧实际分片数把发送时间限制在 ~30ms (留 10ms 给下一帧),
-     *       单片间隔 = 30ms / 片数, 夹在 [300us, 基准] 之间 ——
-     *       小帧保持原来的平滑节奏, 大帧自动加快免得堵队列。 */
+    /* ⚠️⚠️ RTP 时间戳必须来自**采集时间轴**, 不能用发送时刻的墙钟:
+     *   原实现 (void)pts_ms 并用 now_ms()*90, 于是帧被 pacing/队列延后时时间戳
+     *   跟着后移, 帧间隔在 11~40ms 之间乱跳。Chrome 的帧重组器按时间戳分组,
+     *   实测只重组出 19fps (设备发 24.7fps)、freeze 18% —— 包没丢, 是时间轴乱了。
+     *   现在优先用上层传下来的采集 PTS (固定 40ms 步进, 单位 90kHz/300, 需 ×300),
+     *   pts_ms==0 时退回墙钟 (音频/兼容路径)。 */
+    if (pts_ms != 0) {
+        /* ⚠️ 必须强制单调: 上层 PTS 是"固定步进 + 偏差超 2 帧重对齐"生成的,
+         * 重对齐会让时间戳往回跳 —— 非单调的 RTP 时间戳会被 Chrome 当作过期帧
+         * 丢弃, 实测直接让解码率掉到 3.6%。这里只保证严格递增, 不改变节奏。 */
+        uint32_t ts = (uint32_t)((pts_ms * 300u) & 0xFFFFFFFFu);
+        if ((int32_t)(ts - s->last_vts) <= 0) {
+            ts = s->last_vts + 1;
+        }
+        s->last_vts = ts;
+        s->vhdr.timestamp = ts;
+    } else {
+        s->vhdr.timestamp = (uint32_t)(((uint64_t)(now_ms() - (int64_t)s->t0_ms) * 90) & 0xFFFFFFFFu);
+    }
+    /* 帧内 pacing。
+     * ⚠️⚠️ 2026-11-28 A/B 实测结论: **大帧也必须快发, 不能按链路速率铺开**。
+     *   试过"len>24KB 的帧按 3Mbps 整形"(IDR 45KB -> 34 包 × 3.5ms ≈ 120ms):
+     *     sndmax 33ms→125ms, gapmax 66ms→158ms, cum 3→22, miss 0→91。
+     *   原因: 即使铺到 120ms 也仍快于链路真实能承载的 ~180ms, 该丢的还是丢;
+     *   而每 4.8s 一次 120ms 的强制停发把后续帧全推后, 反而制造了肉眼可见的
+     *   "每 5 秒卡一下"。现在的做法是**尽快全部塞出去**, 丢的包靠 NACK 重传
+     *   (重传有独立 pacing, 见 rtc_retx_pacing_wait) 在 1~2 个 RTT 内补齐 ——
+     *   实测 miss=0、gapmax=66ms、cum 只涨 3。
+     * ⚠️ 历史坑(保留): 逐包 1.8ms × 7 包 = 12.6ms 时帧尾包晚到会被 Chrome 的
+     *   帧重组器判超时整帧丢弃 (包其实都到了), 所以 base 只能 900us(P2P)/2900us(中继)。 */
     {
-        const int payload = rtp_mtu_for(s) - RTP_HDR_LEN - 2;
-        int npk = (payload > 0) ? (len / payload + 1) : 1;
         int base = rtc_session_is_relay(s) ? RTC_RTP_PACING_US : RTC_RTP_PACING_P2P_US;
-        int pace = 30000 / (npk > 0 ? npk : 1);
-        if (pace < 300) {
-            pace = 300;
-        }
-        if (pace > base) {
-            pace = base;
-        }
-        s_pace_us = pace;
+        s_pace_us = base;
         /* 每帧重新对齐截止时刻: 上一帧的欠账不带入下一帧 */
         s_pace_due_us = esp_timer_get_time();
     }
@@ -1395,6 +1715,37 @@ static void handle_rtcp(rtc_session_t *s, const uint8_t *buf, int len)
                     s->st.remb_bps = bps > 0xFFFFFFFFull ? 0xFFFFFFFFu : (uint32_t)bps;
                 }
             }
+        } else if (pt == 201) {
+            /* RFC 3550 Receiver Report: header(4) + sender_ssrc(4) + report blocks。
+             * 每个 report block 24 字节:
+             *   [0..3]   SSRC_n (被报告的源, 即我们的 video/audio SSRC)
+             *   [4]      fraction lost (0~255, 即 丢包率×256)
+             *   [5..7]   cumulative number of packets lost (24 bit, 有符号)
+             *   [8..11]  extended highest sequence number received
+             *   [12..15] interarrival jitter
+             *   [16..19] LSR   [20..23] DLSR
+             * ⚠️ 设备端唯一能看到的「空口真实丢包」就在这里 —— esp_hosted 把 C5 的
+             * ENOBUFS 吞掉了, 本地队列也没丢, 之前 ABR 完全是瞎的。 */
+            if (plen >= 8) {
+                int blocks = fmt & 0x1F;              /* RC = 报告块数 */
+                int avail = (plen - 8) / 24;
+                if (blocks > avail) {
+                    blocks = avail;
+                }
+                s->st.rr_count++;
+                for (int bi = 0; bi < blocks; bi++) {
+                    const uint8_t *b = pt_buf + off + 8 + bi * 24;
+                    uint32_t ssrc = ((uint32_t)b[0] << 24) | ((uint32_t)b[1] << 16) |
+                                    ((uint32_t)b[2] << 8) | (uint32_t)b[3];
+                    if (ssrc != s->video_ssrc) {
+                        continue;   /* 只取视频流的报告, 音频丢包不该影响视频码率 */
+                    }
+                    s->st.rr_frac_lost = b[4];
+                    s->st.rr_cum_lost = ((uint32_t)b[5] << 16) | ((uint32_t)b[6] << 8) | b[7];
+                    s->st.rr_jitter_us = ((uint32_t)b[12] << 24) | ((uint32_t)b[13] << 16) |
+                                         ((uint32_t)b[14] << 8) | (uint32_t)b[15];
+                }
+            }
         } else if (pt == 205) {
             /* RFC 4585 Generic NACK: header(4) + sender_ssrc(4) + media_ssrc(4) + FCI(4*N)
              * FCI = PID(16bit) + BLP(16bit), BLP 位图表示 PID+1 .. PID+16 是否也丢。 */
@@ -1408,16 +1759,27 @@ static void handle_rtcp(rtc_session_t *s, const uint8_t *buf, int len)
                 }
                 const uint8_t *fci = pt_buf + off + 12;
                 int fl = plen - 12;
-                int budget = 64;   /* 单次上限: 防止突发重传把 TX 队列重新打爆 */
+                /* ⚠️ 单次上限 64 -> 16: 64 包 = 87KB, 在 1.75Mbps 中继链路上是
+                 * 0.4s 的空口时间, 却在一个循环里瞬间灌进驱动队列 -> 队列溢出,
+                 * 把本来只丢的几个包放大成整段丢包 (丢包 52 / nack 72 的实测就是
+                 * 这个回路)。改小后靠 Chrome 的重复 NACK 补齐, 每包之间按当前
+                 * 节奏 pacing, 让重传与主码流共享同一条链路。
+                 * ⚠️ pacing 用**重传专用**状态 (见 rtc_retx_pacing_wait): 共用媒体的
+                 * s_pace_due_us 会把媒体帧的发送截止时刻一路往后推。 */
+                int budget = 16;
+                s_retx_pace_us = rtc_session_is_relay(s) ? RTC_RTP_PACING_US : RTC_RTP_PACING_P2P_US;
+                s_retx_due_us = esp_timer_get_time();
                 for (int k = 0; k + 4 <= fl && budget > 0; k += 4) {
                     uint16_t pid = (uint16_t)(((uint16_t)fci[k] << 8) | fci[k + 1]);
                     uint16_t blp = (uint16_t)(((uint16_t)fci[k + 2] << 8) | fci[k + 3]);
                     g_retx_req = pid;
                     g_retx_ssrc = mssrc;
+                    rtc_retx_pacing_wait();
                     retx_send(s, mssrc, pid);
                     budget--;
                     for (int b = 0; b < 16 && budget > 0; b++) {
                         if (blp & (1u << b)) {
+                            rtc_retx_pacing_wait();
                             retx_send(s, mssrc, (uint16_t)(pid + 1 + b));
                             budget--;
                         }
@@ -1490,6 +1852,7 @@ static void handle_datagram(rtc_session_t *s, const uint8_t *buf, int len,
                 s->turn = tmp;
                 s->turn_state = TURN_STATE_ALLOCATED;
                 s->turn_tries = 0;
+                s->turn_437_retry = 0;
                 s->turn_alloc_ok_ms = now_ms();
                 ESP_LOGI(TAG, "TURN allocated: relay %s:%u lifetime=%u mapped %s:%u",
                          tmp.relay_ip, tmp.relay_port, (unsigned)tmp.lifetime,
@@ -1527,19 +1890,53 @@ static void handle_datagram(rtc_session_t *s, const uint8_t *buf, int len,
                     s->turn_tries = 0;
                     turn_alloc_begin(s);
                 } else if (tmp.error_code == 437) {
-                    /* 437 Allocation Mismatch (RFC 5766 §6.2):
-                     * 带**跨会话缓存的 nonce** 直接鉴权时, 服务器会把新 5 元组上的
-                     * Allocate 当成「旧分配复用」而拒绝 (实测 offer 前 prealloc 每次
-                     * 都拿 437, 而同一个 nonce 在无分配的新会话里本该正常)。
-                     * 处理: 丢掉缓存的 realm/nonce, 退回「无鉴权首包 -> 401 -> 鉴权」
-                     * 的两趟握手, 拿到属于本 5 元组的新 nonce。 */
+                    /* 437 Allocation Mismatch (RFC 5766 §6.2): 这个 5 元组上**已经有
+                     * 分配**, 服务器拒绝再分配一条。根因不是 nonce —— 每轮都已经
+                     * 「无鉴权首包 -> 401 -> 拿本会话新 nonce -> 鉴权 Allocate」,
+                     * 照样 437。真正的原因是外部端口被复用: 上一个会话的分配还没
+                     * 过期 (释放包丢了 / 释放尚未被服务器处理), 而家用 NAT 常把新
+                     * 会话的本地端口映射成同一个外部端口, 服务器看到的就是同一条
+                     * 5 元组。实测表现: 切一次模式后中继必挂, 要等十几秒才有一次
+                     * 能分配成功。
+                     * 正解: 先 Refresh(lifetime=0) 把这个残留分配删掉, 再重新
+                     * Allocate。只丢 nonce 重试是死循环 (437 -> 401 -> 437)。 */
+                    bool purged = false;
+                    if (s->turn_437_retry == 0) {
+                        uint8_t rb[512];
+                        int rn = 0;
+                        if (rtc_turn_refresh_request(&s->turn, 0, rb, sizeof(rb), &rn) == 0 &&
+                            rn > 0) {
+                            ESP_LOGW(TAG, "TURN 437: purge stale allocation (Refresh lifetime=0)");
+                            turn_send_ctl(s, rb, rn);
+                            turn_send_ctl(s, rb, rn);   /* UDP 可能丢, 连发两次 */
+                            s->turn_437_retry++;
+                            s->turn_tries = 0;
+                            s->turn_last_ms = now_ms();
+                            vTaskDelay(pdMS_TO_TICKS(150));   /* 等服务器删完再要新的 */
+                            turn_alloc_begin(s);
+                            purged = true;
+                        }
+                    }
+                    if (!purged) {
                     ESP_LOGW(TAG, "TURN 437 (allocation mismatch), drop cached nonce & retry");
                     s->turn.realm[0] = 0;
                     s->turn.nonce[0] = 0;
                     s_turn_realm_cache[0] = 0;
                     s_turn_nonce_cache[0] = 0;
                     s->turn_tries = 0;
-                    turn_alloc_begin(s);
+                    /* ⚠️ 必须限次: 服务器持续回 437 时旧实现会 437->401->437 立即重试,
+                    * 形成死循环 (实测刷屏并占满 CPU), 且永远连不上中继。
+                    * 3 次后退避放弃本会话的 TURN, 让 ICE 走其它候选/快速失败。 */
+                    if (++s->turn_437_retry > 3) {
+                       ESP_LOGE(TAG, "TURN 437 x%d, give up TURN for this session",
+                                s->turn_437_retry);
+                       s->turn_on = 0;
+                       s->turn_state = TURN_STATE_IDLE;
+                    } else {
+                       vTaskDelay(pdMS_TO_TICKS(100));
+                       turn_alloc_begin(s);
+                    }
+                    }
                 } else {
                     ESP_LOGW(TAG, "TURN Allocate failed %d %s", tmp.error_code, tmp.error_reason);
                     /* 诊断: 把错误码/原因塞进 relay_ip 供 rp_rip 观察 */
@@ -1987,8 +2384,12 @@ int rtc_session_start(rtc_session_t *s)
     }
     set_state(s, RTC_SESSION_CONNECTING);
     s->running = true;
-    BaseType_t ok = xTaskCreate(session_task, "rtc_session", SESSION_TASK_STACK,
-                                s, SESSION_TASK_PRIO, &s->task);
+    /* 2026-11-28 绑核: rtc_session 承担 RTP 发送 / RTCP / NACK 重传 / SRTP, 与
+     * h264_feed(prio21)、pc_send 一起放在 **CPU1 (视频核)**, 与 CPU0 上的信令/
+     * MQTT/BLE/串口日志隔离。之前不绑核 (tskNO_AFFINITY) 会被调度器随机分配,
+     * MQTT 重连或 UART 日志突发时可能打断收包/重传节奏。 */
+    BaseType_t ok = xTaskCreatePinnedToCore(session_task, "rtc_session", SESSION_TASK_STACK,
+                                            s, SESSION_TASK_PRIO, &s->task, 1);
     if (ok != pdPASS) {
         s->running = false;
         return -4;

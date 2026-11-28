@@ -332,15 +332,15 @@
     function iceServersFor(room) {
       const user = room || normalizeRoom(roomEl.value) || IOT_USER;
       const pass = user || IOT_PASS;
-      /* relay 模式优先 TURN/TCP: UDP TURN 在 ICE 刚连上时首包偶发丢失 ->
-       * DTLS 等 ClientHello 超时 1.2s 再重来。TCP 由传输层保证首包到达。 */
-      const mode = document.querySelector('input[name="transport"]:checked')?.value || 'p2p';
-      const turnUrl = mode === 'relay'
-        ? 'turn:118.195.165.43:3478?transport=tcp'
-        : 'turn:118.195.165.43:3478';
+      /* 两种模式统一走 UDP TURN。旧的 relay=TCP TURN 是为了规避
+       * "UDP 首包丢失 -> DTLS 等 1.2s 超时"，但那个 1.2s 已在设备端改成
+       * 200ms 起步重传。实测 TCP TURN 反而更差:
+       *   中继 gather 从 620ms 降到 250ms (TCP 要多一次 connect + 分配),
+       *   且 1.5~4Mbps 视频走 TCP 单连接会队头阻塞 -> ABR 崩到 2688kbps,
+       *   首帧后 8s 无新帧、fps 0。换回 UDP 后首帧 2.46s -> 1.46s、fps 27。 */
       return [
         { urls: 'stun:118.195.165.43:3478' },
-        { urls: turnUrl, username: user, credential: pass }
+        { urls: 'turn:118.195.165.43:3478', username: user, credential: pass }
       ];
     }
 
@@ -378,6 +378,11 @@
     // 自动刷新页面恢复干净状态 (5 分钟内只自动刷新一次).
     let lowDrCount = 0;
     let prevFrames = null;   // 瞬时解码率: 上一采样点的 framesReceived/framesDecoded
+    /* 丢包/nack 的「近 1 秒增量」。
+     * packetsLost 是 Chrome 结算后的净丢包 (NACK 补回来会回退), nackCount 只增不减 ——
+     * 所以页面原来只显示两个累计值时, 用户看到的「nack 一直在涨」其实是历史总和,
+     * 无法分辨「现在还在丢」还是「几分钟前丢了 200 包早已补回」。这里额外显示 /s。 */
+    let prevNet = null;
     let connGraceTs = 0;     // 连接建立时刻: 前 15s 宽限期 (设备端连接瞬间 send 阻塞 2.8~8s,
                              // 首帧延迟期间解码率为 0, 宽限期内不判定降级, 避免误降级重连风暴)
     const lastAutoReload = () => parseInt(sessionStorage.getItem('autoReloadTs') || '0', 10);
@@ -398,11 +403,27 @@
             if (dRecv > 0) instDr = (dDec / dRecv * 100).toFixed(0) + '%';
           }
           prevFrames = { recv: fr, dec: fd };
+          /* 净丢包/补包请求的秒增量: 两个都是累计量, 只有增量能反映"现在"。
+           * lostInc < 0 说明本秒内 NACK 补回多于新丢 (Chrome 会把 packetsLost 调回去),
+           * 属于恢复, 按 0 显示。 */
+          let lostInc = 0, nackInc = 0;
+          const lostRaw = j.video.lost || 0, nackRaw = j.video.nack || 0;
+          if (prevNet) {
+            /* 重连后 getStats 的累计量会归零/跳变, 此时不作增量, 只重新对齐基准 */
+            if (lostRaw < prevNet.lost || nackRaw < prevNet.nack) {
+              prevNet = null;
+            } else {
+              lostInc = lostRaw - prevNet.lost;
+              if (lostInc < 0) lostInc = 0;
+              nackInc = nackRaw - prevNet.nack;
+            }
+          }
+          prevNet = { lost: lostRaw, nack: nackRaw };
           const el = $('stats');
           el.textContent = 'fps: ' + fps.toFixed(1) +
             ' | ' + (video.videoWidth || '-') + 'x' + (video.videoHeight || '-') +
-            ' | 丢包: ' + j.video.lost +
-            ' | nack: ' + j.video.nack +
+            ' | 丢包: ' + j.video.lost + ' (+' + lostInc + '/s)' +
+            ' | nack: ' + j.video.nack + ' (+' + nackInc + '/s)' +
             ' | 解码率: ' + (j.video.decodeRate || '-') + '(实时' + instDr + ')' +
             ' | rtt: ' + (j.rtt ? (j.rtt * 1000).toFixed(0) : '-') + 'ms' +
             (j.video.framesDecoded ? ' | 解码帧: ' + j.video.framesDecoded : '');

@@ -21,7 +21,15 @@ extern "C" {
 /* ============ 编码参数 (编译期默认, 可调) ============ */
 #define M2M_WIDTH   1920
 #define M2M_HEIGHT  1080
+/* 编码帧率。传感器/ISP 固定出 M2M_SRC_FPS(25) 帧, 这里低于源帧率时由
+ * h264_direct.c 的 feed_once 按比例抽帧 (抽掉的不做 cache 同步也不编码, 直接 QBUF)。
+ * 2026-11-28: 产品决定先保 25fps 流畅度, 当前取 25 (= M2M_SRC_FPS,
+ * 抽帧分支在编译期即消失, 零开销)。需要换档时只改这一个数:
+ * 1080p 单帧硬编实测 34~37ms, 25fps 只剩 4~6ms 余量; 改 20 后每帧预算 50ms,
+ * 余量升到 14~16ms (抽帧比例由 M2M_SRC_FPS/M2M_FPS 自动推导)。 */
 #define M2M_FPS     25
+/* 采集侧实际帧率 (SC2336 + ISP 输出)。用于 M2M_FPS < M2M_SRC_FPS 时的抽帧比例。 */
+#define M2M_SRC_FPS 25
 /* ⚠️ esp_video 2.3.0 的 h264 设备用 `.fps = h264_video->gop`
  * (esp_video_h264_device.c:204)，码控每帧预算 = BITRATE / GOP。
  * M2M_I_PERIOD=10 时若填 2M -> 每帧预算 26KB -> 25fps 实际可到 ~5M
@@ -88,6 +96,16 @@ int v4l2_m2m_get_frame(uint8_t **data, int *size, uint32_t *pts);
  * @brief 归还 get_frame 拿到的编码输出 buffer (发送完必须调用, 否则编码器停).
  */
 void v4l2_m2m_put_frame(void);
+
+/**
+ * @brief 等一帧编码输出就绪 (编码器推帧时立即唤醒)。
+ * @param timeout_ms 超时毫秒数
+ * @return true = 有新帧可取, false = 超时
+ * @note ⚠️ 发送任务不能用固定 sleep 轮询: CONFIG_FREERTOS_HZ=100 时最小睡眠 10ms,
+ *       等于给每帧额外叠加最多 10ms 的延迟抖动, Chrome 的 jitter buffer 会因此
+ *       从 ~20ms 涨到 70ms+ 并频繁判冻结。要靠这个信号量做到「编码完立刻发」。
+ */
+bool v4l2_m2m_wait_frame(uint32_t timeout_ms);
 
 /**
  * @brief 动态设置码率 (V4L2_CID_MPEG_VIDEO_BITRATE).

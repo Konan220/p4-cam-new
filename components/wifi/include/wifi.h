@@ -1,3 +1,5 @@
+#pragma once
+
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_mac.h"
@@ -48,6 +50,10 @@ void wifi_stop_auto_reconnect(void);
  * 它仍返回 ESP_OK，因此监控/重连逻辑必须额外判断本函数。
  */
 bool wifi_has_ip(void);
+
+/* STA MAC (走 ESP-Hosted 向 C5 查询; 供 MQTT info.mac 上报)。
+ * 失败返回 false, mac 内容未定义。 */
+bool wifi_get_sta_mac(uint8_t mac[6]);
 
 /* ==================== WiFi 扫描（配网用，结果由 BLE 回传 App） ==================== */
 

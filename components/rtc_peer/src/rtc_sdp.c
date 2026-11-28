@@ -33,7 +33,7 @@ int rtc_sdp_build_offer(char *buf, int cap, const char *ufrag, const char *pwd,
         app(buf, cap, &pos, "o=- %lu 2 IN IP4 0.0.0.0\r\n", (unsigned long)session_id) ||
         app(buf, cap, &pos, "s=-\r\n") ||
         app(buf, cap, &pos, "t=0 0\r\n") ||
-        app(buf, cap, &pos, "a=group:BUNDLE 0 1\r\n") ||
+        app(buf, cap, &pos, "a=group:BUNDLE 0\r\n") ||
         app(buf, cap, &pos, "a=msid-semantic: WMS\r\n") ||
         app(buf, cap, &pos, "m=video 9 UDP/TLS/RTP/SAVPF 96\r\n") ||
         app(buf, cap, &pos, "c=IN IP4 0.0.0.0\r\n") ||
@@ -45,19 +45,18 @@ int rtc_sdp_build_offer(char *buf, int cap, const char *ufrag, const char *pwd,
         app(buf, cap, &pos, "a=fingerprint:%s\r\n", fingerprint) ||
         app(buf, cap, &pos, "a=setup:actpass\r\n") ||
         app(buf, cap, &pos, "a=rtpmap:96 H264/90000\r\n") ||
+        /* ⚠️ profile-level-id 必须是 4.0 (42e028): 1080p25 = 8160 MBs / 204000 MB/s,
+         * 已超过 Level 3.1 的 3600 MBs / 108000 MB/s。原来写 42e01f(3.1) —— Chrome
+         * 宽容，但 Safari/iOS 会按 level 解析失败或拒绝解码。 */
         app(buf, cap, &pos, "a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;"
-                            "profile-level-id=42e01f\r\n") ||
-        app(buf, cap, &pos, "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n") ||
-        app(buf, cap, &pos, "c=IN IP4 0.0.0.0\r\n") ||
-        app(buf, cap, &pos, "a=rtcp-mux\r\n") ||
-        app(buf, cap, &pos, "a=mid:1\r\n") ||
-        app(buf, cap, &pos, "a=sendrecv\r\n") ||
-        app(buf, cap, &pos, "a=ice-ufrag:%s\r\n", ufrag) ||
-        app(buf, cap, &pos, "a=ice-pwd:%s\r\n", pwd) ||
-        app(buf, cap, &pos, "a=fingerprint:%s\r\n", fingerprint) ||
-        app(buf, cap, &pos, "a=setup:actpass\r\n") ||
-        app(buf, cap, &pos, "a=rtpmap:111 opus/48000/2\r\n") ||
-        app(buf, cap, &pos, "a=fmtp:111 minptime=10;useinbandfec=1\r\n")) {
+                            "profile-level-id=42e028\r\n") ||
+        /* ⚠️ 必须显式宣告反馈能力, 否则浏览器不发这些 RTCP:
+         *   - nack pli : 丢包/参考链断时请求关键帧 (我们没有它就只能等自然 GOP)
+         *   - goog-remb: 接收端带宽估计 (之前 ABR 看不到网络反馈, 就是因为没宣告) */
+        app(buf, cap, &pos, "a=rtcp-fb:96 nack\r\n") ||
+        app(buf, cap, &pos, "a=rtcp-fb:96 nack pli\r\n") ||
+        app(buf, cap, &pos, "a=rtcp-fb:96 goog-remb\r\n")) {
+        // 纯视频会话: 原实现还带一条 opus 音频 m-line (产品决策已取消对讲), 现移除。
         return -1;
     }
     return pos;

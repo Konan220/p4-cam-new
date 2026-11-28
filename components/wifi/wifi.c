@@ -1,6 +1,8 @@
 #include "wifi.h"
 #include "cJSON.h"
 #include "esp_hosted.h"
+#include "esp_hosted_host_fw_ver.h"
+#include <inttypes.h>
 #include <stdbool.h>
 #include <sys/types.h>
 
@@ -189,6 +191,40 @@ static void event_handler(void *arg, esp_event_base_t event_base, int32_t event_
                          ap_info.primary >= 36 ? "5G" : "2.4G");
             }
         }
+        /* ⚠️ 省电模式必须在**关联之后**再确认一次: esp_wifi_set_ps(WIFI_PS_NONE)
+         * 在 start() 后、关联前下发, 经 esp_hosted RPC 到 C5 后可能在关联/
+         * 重连时被重置回默认 MIN_MODEM -> 出现「0% 丢包但 RTT 在 2ms↔70ms
+         * 之间摆动」的典型 modem-sleep 特征 (电台只在 beacon 醒来时才收包)。 */
+        {
+            esp_err_t ps_err = esp_wifi_set_ps(WIFI_PS_NONE);
+            wifi_ps_type_t ps = WIFI_PS_MIN_MODEM;
+            esp_err_t ps_get = esp_wifi_get_ps(&ps);
+            ESP_LOGI(TAG, "PS: set=%d get=%d mode=%d (%s)", (int)ps_err, (int)ps_get,
+                     (int)ps, ps == WIFI_PS_NONE ? "NONE ok" : "仍开着省电!");
+        }
+        /* 空口尾延迟治理 (1080p25 卡顿的根因):
+         * 实测 ICMP 1400B 在 -35dBm 下 p50=6ms 但 p99=50ms/max=277ms, 与 Chrome
+         * 抖动缓冲(≈50ms)同量级 —— 个别包被推迟到帧重组截止之后, 那一帧就废了
+         * (所以 packetsLost 极低, framesReceived 却只有 20~21fps)。
+         * 2.4G 的 11b/g 低速档是尾延迟的主要放大器: 一个 1400B 包用 11Mbps 只需 1ms,
+         * 掉到 1Mbps 要 11ms, 再重传两次就是 30~50ms。这里关掉 11b 只留 11g/11n,
+         * 并把发射速率钉在 MCS7/SGI —— 信号 -35dBm 时速率不是瓶颈, 时延才是。
+         * ⚠️ 实测 esp_hosted 2.12.6 从机固件对这三个 RPC 返回 0x106
+         *    (ESP_ERR_NOT_SUPPORTED), 即当前 C5 slave 版本下不生效; 升级到
+         *    3.x (含 "cp/wifi retries TX when pool full" 修复) 后本段会自动激活。
+         * 全部走 esp_hosted RPC, 失败只记日志, 不影响已建立的连接。 */
+        {
+            esp_err_t e_proto = esp_wifi_set_protocol(WIFI_IF_STA,
+                                                      WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N);
+            esp_err_t e_rate = esp_wifi_config_80211_tx_rate(WIFI_IF_STA,
+                                                             WIFI_PHY_RATE_MCS7_SGI);
+            wifi_phy_mode_t phymode = WIFI_PHY_MODE_11G;
+            (void)esp_wifi_sta_get_negotiated_phymode(&phymode);
+            ESP_LOGI(TAG, "PHY: proto=%d rate=%d mode=%d (%s)", (int)e_proto, (int)e_rate,
+                     (int)phymode,
+                     (e_proto == ESP_ERR_NOT_SUPPORTED || e_rate == ESP_ERR_NOT_SUPPORTED)
+                         ? "从机固件不支持(需 C5 slave 3.x)" : "已应用");
+        }
 
         // GOT_IP 时设置主机名 (esp_hosted/C6 已就绪, 可安全获取 WiFi MAC)
         if (s_sta_netif) {
@@ -310,6 +346,21 @@ void init_wifi(wifi_callback_t callback) {
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
     esp_wifi_init(&cfg); // 启动WiFi驱动
     s_wifi_driver_inited = true;
+    /* 打印 host 驱动与 C5 从机固件版本: esp_hosted 只在 debug 级别打这两项,
+     * 排查「要不要重烧 C5 固件」时必须先知道实际在跑哪个版本 (slave 固件是
+     * 独立编译烧录的, 与 P4 的 P4 固件版本可以脱节)。 */
+    {
+        esp_hosted_coprocessor_fwver_t fw = {0};
+        if (esp_hosted_get_coprocessor_fwversion(&fw) == ESP_OK) {
+            ESP_LOGI(TAG, "ESP-Hosted host(驱动)=%d.%d.%d slave(C5)=%" PRIu32 ".%" PRIu32 ".%" PRIu32,
+                     ESP_HOSTED_VERSION_MAJOR_1, ESP_HOSTED_VERSION_MINOR_1,
+                     ESP_HOSTED_VERSION_PATCH_1, fw.major1, fw.minor1, fw.patch1);
+        } else {
+            ESP_LOGW(TAG, "ESP-Hosted host(驱动)=%d.%d.%d, 读取 slave 版本失败",
+                     ESP_HOSTED_VERSION_MAJOR_1, ESP_HOSTED_VERSION_MINOR_1,
+                     ESP_HOSTED_VERSION_PATCH_1);
+        }
+    }
 
     // 步骤 4: 创建事件组用于任务同步
     s_wifi_event_group = xEventGroupCreate();
@@ -423,4 +474,13 @@ bool wifi_has_ip(void)
         return false;
     }
     return ip_info.ip.addr != 0;
+}
+
+bool wifi_get_sta_mac(uint8_t mac[6])
+{
+    if (mac == NULL) {
+        return false;
+    }
+    /* P4 自身没有射频: STA MAC 由 C5 侧持有, esp_wifi_get_mac 会经 ESP-Hosted 取回。 */
+    return esp_wifi_get_mac(WIFI_IF_STA, mac) == ESP_OK;
 }

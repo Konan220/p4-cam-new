@@ -4,16 +4,10 @@
   "idf.openOcdConfigs": [
     "board/esp32p4-builtin.cfg"
   ],
-  "idf.currentSetup": "/Users/a1/dev/espidf/v6.0.2/esp-idf",
+  "idf.currentSetup": "O:\\Env\\ESPIDF\\v6.0.2\\v6.0.2\\esp-idf",
   "idf.customExtraVars": {
     "IDF_TARGET": "esp32p4"
   },
-  "clangd.path": "/Users/a1/.espressif/tools/esp-clang/esp-20.1.1_20250829/esp-clang/bin/clangd",
-  "clangd.arguments": [
-    "--background-index",
-    "--query-driver=**",
-    "--compile-commands-dir=/Users/a1/dev/Soft/p4_-cam/build"
-  ],
   "idf.flashType": "UART",
-  "idf.port": "/dev/tty.usbmodem1101"
+  "idf.port": "COM14"
 }

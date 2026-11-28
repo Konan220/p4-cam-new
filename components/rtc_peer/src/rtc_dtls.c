@@ -368,6 +368,12 @@ int rtc_dtls_init(rtc_dtls_t *d)
     }
     mbedtls_ssl_conf_srtp_mki_value_supported(&d->conf, MBEDTLS_SSL_DTLS_SRTP_MKI_UNSUPPORTED);
 
+    /* DTLS 重传窗口: mbedtls 默认从 1000ms 起步 (随后 2000/4000ms), 握手包丢一次
+     * 就要多等 1s —— docs.md §26 记录的「DTLS 首次握手失败重试后首帧 6.33s」就是
+     * 这段。浏览器侧起始 RTO 只有 50~100ms; 这里取 200ms 起步、1.5s 上限: 丢包重传
+     * 更快, 又不会在 RTT~200ms 的中继路径上产生无谓重传。 */
+    mbedtls_ssl_conf_handshake_timeout(&d->conf, 200, 1500);
+
     ret = mbedtls_ssl_setup(&d->ssl, &d->conf);
     if (ret != 0) {
         ESP_LOGE(TAG, "ssl_setup failed: -0x%04X", -ret);
@@ -517,6 +523,9 @@ uint16_t rtc_dtls_srtp_profile(rtc_dtls_t *d)
     d->rx_dgram++;
 
     dtls_drive(d);
+    if (d->state != RTC_DTLS_STATE_CONNECTED) {
+        ESP_LOGI(TAG, "feed %dB -> out=%d st=%d", len, d->out_cnt, (int)d->state);
+    }
     return 0;
 }
 
@@ -545,7 +554,11 @@ int rtc_dtls_tick(rtc_dtls_t *d)
     if (d == NULL || !d->inited) {
         return -1;
     }
+    int before = d->out_cnt;
     dtls_drive(d);
+    if (d->out_cnt != before && d->state != RTC_DTLS_STATE_CONNECTED) {
+        ESP_LOGI(TAG, "tick -> out=%d st=%d", d->out_cnt, (int)d->state);
+    }
     return 0;
 }
 

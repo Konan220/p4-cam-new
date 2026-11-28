@@ -25,5 +25,5 @@ idf_component_register(
     INCLUDE_DIRS ./include
     REQUIRES esp_http_client esp_websocket_client esp_netif webrtc_utils espressif__cjson esp_timer
              espressif__esp_capture espressif__esp_video espressif__esp_h264
-             espressif__media_lib_sal espressif__esp_peer rtc_peer
+             espressif__media_lib_sal espressif__esp_peer rtc_peer bles
 )

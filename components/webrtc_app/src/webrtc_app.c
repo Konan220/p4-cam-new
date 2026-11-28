@@ -182,24 +182,28 @@ static esp_peer_default_cfg_t s_peer_default_cfg = {
     },
 };
 
-/* media_lib 线程调度 + 绑核 (2026-10-20 修复文档):
- * CPU0 = 网络核: pc_task / pc_send / MQTT；CPU1 = 媒体核: 摄像头/ISP、m2m_feed、Adec/ARender。
- * media_lib_sal 默认 core_id=0，不显式指定会把解码/渲染也挤到 CPU0。
- * ⚠️ 若实机 4Mbps 下 fps 下降，可把 pc_send 改回 tskNO_AFFINITY (0x7FFFFFFF)。 */
+/* media_lib 线程调度 + 绑核
+ * 2026-11-28 按产品要求重排: **CPU1 = 视频核**, CPU0 = 其余 (信令/MQTT/BLE/UART/网络栈)。
+ *   CPU1: h264_feed (直连编码喂帧, prio 21, 见 h264_direct.c) + pc_send (SRTP/RTP 发送)
+ *         + rtc_session (自研引擎的收包/RTCP/重传任务)
+ *   CPU0: pc_task (信令/ICE)、MQTT、BLE、串口日志、lwIP tcpip 等
+ * 目的: 把"编码 + 发送"这条实时链放在同一个核上, 与 MQTT/BLE/UART 的突发完全隔离,
+ *       避免其它任务的日志/重连抖动打断发送节奏。
+ * ⚠️ 实测两核本来就都很闲 (IDLE1≈98% / IDLE0≈92%), 所以这不是"加算力", 而是"隔离干扰";
+ *    若实机出现发送 fps 下降, 可把 pc_send 改回 tskNO_AFFINITY (0x7FFFFFFF)。 */
 static void webrtc_thread_scheduler(const char *thread_name, media_lib_thread_cfg_t *thread_cfg)
 {
     if (thread_cfg == NULL) return;
     if (thread_name && strcmp(thread_name, "pc_task") == 0) {
         thread_cfg->stack_size = 32 * 1024;
-        thread_cfg->core_id = 0;   /* 信令/ICE 主循环 -> CPU0 */
+        thread_cfg->core_id = 0;   /* 信令/ICE 主循环 -> CPU0 (非实时) */
     } else if (thread_name && strcmp(thread_name, "pc_send") == 0) {
         thread_cfg->stack_size = 8 * 1024;
-        thread_cfg->core_id = 0;   /* 发送/SRTP -> CPU0 */
+        thread_cfg->core_id = 1;   /* 发送/SRTP -> CPU1 (视频核) */
     } else if (thread_name && (strcmp(thread_name, "Adec") == 0 || strcmp(thread_name, "ARender") == 0)) {
-        /* OPUS 解码 (av_render "Adec" 线程) 48k SILK 栈需求大:
-         * 默认 4KB 栈实测 silk_decode_core Stack protection fault 崩溃 */
+        /* 音频已按产品决策停用; 保留分支只为兼容宏打开时不会把解码/渲染挤到 CPU0 */
         thread_cfg->stack_size = 16 * 1024;
-        thread_cfg->core_id = 1;   /* 音频解码/渲染 -> CPU1 (媒体核) */
+        thread_cfg->core_id = 1;
     }
 }
 
@@ -211,7 +215,7 @@ static void webrtc_thread_scheduler(const char *thread_name, media_lib_thread_cf
  *   分辨率保持 1920x1080（s_video_w/h），只限码率，不动分辨率。 */
 #define LAN_BITRATE    (2 * 1024 * 1024)      /* 2M: 局域网直连（上限） */
 #define VIDEO_BITRATE  (2 * 1024 * 1024)      /* 2M: 公网 P2P */
-#define RELAY_BITRATE  (1792 * 1024)          /* 1.75M: TURN relay 连接 (4G) */
+#define RELAY_BITRATE  (1280 * 1024)          /* 1.25M: TURN relay 连接 */
 
 static int webrtc_event_handler(esp_webrtc_event_t *event, void *ctx)
 {
@@ -468,8 +472,14 @@ static void webrtc_app_task(void *arg)
      * 疯狂刷屏且拖慢发送 (串口 busy-wait), 必须屏蔽到 WARN */
     esp_log_level_set("UDPH", ESP_LOG_WARN);
     /* 3A (esp_ipa AWB) 模型失配警告降噪: 不同光源色温下 rg/bg 在参考半径外是正常现象,
-     * 算法仍会近似收敛, WARN 刷屏无意义; AE/AGC 不受影响 (INFO 级别以下不输出). */
-    esp_log_level_set("esp_ipa_awb", ESP_LOG_ERROR);
+     * 算法仍会近似收敛, WARN 刷屏无意义; AE/AGC 不受影响 (INFO 级别以下不输出).
+     * ⚠️ 2026-11-28: ERROR -> WARN。原来压到 ERROR 等于把"画面时不时闪烁/偶发单帧
+     * 亮度跳变"的唯一现场证据关掉了 (实测 20s 内出现 1 次单帧 luma +21 又回落,
+     * 而设备侧 get=750 ok=750 qfull=0 big=0, 不是丢帧, 只能从 AE 步进里找原因)。
+     * AWB/AE/AGC 三条 3A 通道统一留 WARN, 便于现场定位光照突变时的过冲。 */
+    esp_log_level_set("esp_ipa_awb", ESP_LOG_WARN);
+    esp_log_level_set("esp_ipa_agc", ESP_LOG_WARN);
+    esp_log_level_set("esp_ipa_ian", ESP_LOG_WARN);
 
     /* 1. 初始化 media_lib_sal (esp_peer/esp_webrtc 依赖 os/socket/tls 适配器) */
     if (media_lib_add_default_adapter() != ESP_OK) {
@@ -576,7 +586,7 @@ static void webrtc_app_task(void *arg)
      *   - M2M 路径: M2M_BITRATE=800k@GOP10 (800k/10 = 10KB/帧, 25fps 实际 ≈2M)
      *   - 直连路径: h264_direct.c 的 2M@GOP50 (码率即真实目标, 连接后按分档改写) */
 #if CONFIG_ESP_WEBRTC_VIDEO_ENC_DIRECT
-    ESP_LOGI(TAG, "WebRTC camera started, room=%s (waiting join, encoder=direct esp_h264 2M@GOP50)",
+    ESP_LOGI(TAG, "WebRTC camera started, room=%s (waiting join, encoder=direct esp_h264 2M@GOP90)",
              sa->room);
 #else
     ESP_LOGI(TAG, "WebRTC camera started, room=%s (waiting join, encoder budget=800k@GOP10≈2M)",
@@ -643,6 +653,29 @@ static void rtc_link_apply_ice(void)
 /* rtc_peer 链路建立回调 (移植自 p4cam): esp_peer 的 CONNECTED 回调在 rtc 路径下不会
  * 触发, 所以按实际路径 (relay / 私网 P2P / 公网 P2P) 下发码率档位的工作挪到这里。
  * 由 esp_webrtc.c 以弱符号调用。 */
+/* 首帧码率突发: 1080p IDR ~34KB, 按 2M 串行化要 136ms —— 这是 "connected→首帧"
+ * 里最大的一段。连接建立后先用 2x 目标码率(上限 4M)把首帧发出去, 600ms 后回落:
+ * IDR 传输缩到 ~70ms。只用短窗口, 因为实测 2.4G 上行**持续** 4M 会 enobufs。 */
+static volatile bool s_burst_running;
+static uint32_t      s_burst_restore_bps;
+
+static void ff_burst_restore_task(void *arg)
+{
+    (void)arg;
+    vTaskDelay(pdMS_TO_TICKS(400));
+    /* ⚠️ 这里**不能**判断 s_connected: 它只在 esp_peer 的 CONNECTED 事件里置位,
+     * 而 rtc_peer 路径下该事件不触发 (串口里从来没有 "[EVT] WebRTC connected"),
+     * s_connected 恒为 false -> 回落永远不执行 -> 编码器整场跑在 2x 码率
+     * (中继 3.6M / LAN 4M), 持续丢包把 ABR 一路压到 floor, 中继直接卡成幻灯片。
+     * 只要 s_webrtc 还在就回落。 */
+    if (s_webrtc != NULL) {
+        esp_webrtc_set_video_bitrate(s_webrtc, s_burst_restore_bps);
+        ESP_LOGI(TAG, "[RTC] first-frame burst end -> %u bps", (unsigned)s_burst_restore_bps);
+    }
+    s_burst_running = false;
+    vTaskDelete(NULL);
+}
+
 void webrtc_app_on_rtc_link_up(void)
 {
     if (s_webrtc == NULL) {
@@ -672,6 +705,26 @@ void webrtc_app_on_rtc_link_up(void)
     ESP_LOGI(TAG, "[RTC] link up remote=%s:%u path=%s link_target=%d apply=%d",
              dbg.remote_ip[0] ? dbg.remote_ip : "?", dbg.remote_port,
              is_turn ? "RELAY(TURN)" : (is_lan ? "LAN" : "WAN"), target, (int)berr);
+    /* ⚠️ 突发倍数 2x -> 1.25x: 链路是瓶颈时"调高码率"并不能让 IDR 更快到达,
+     * 只会让编码器把 IDR 编得更大(实测 2x 时单个 IDR 73KB), 把驱动队列压爆。
+     * 现在只是给首帧留一点额度, 不再制造 250KB 级的开局突刺。 */
+    uint32_t burst = (uint32_t)target + (uint32_t)target / 4u;
+    if (burst > 4u * 1024u * 1024u) {
+        burst = 4u * 1024u * 1024u;
+    }
+    if (burst > (uint32_t)target && !s_burst_running) {
+        s_burst_restore_bps = (uint32_t)target;
+        s_burst_running = true;
+        esp_webrtc_set_video_bitrate(s_webrtc, burst);
+        if (xTaskCreatePinnedToCore(ff_burst_restore_task, "ff_burst", 3072, NULL, 4, NULL, 0) != pdPASS) {
+            s_burst_running = false;
+            esp_webrtc_set_video_bitrate(s_webrtc, (uint32_t)target);
+            ESP_LOGW(TAG, "[RTC] first-frame burst task failed, keep %d bps", target);
+        } else {
+            ESP_LOGI(TAG, "[RTC] first-frame burst %u bps for 400ms, then %d",
+                     (unsigned)burst, target);
+        }
+    }
 }
 #endif /* CONFIG_RTC_PEER_USE */
 

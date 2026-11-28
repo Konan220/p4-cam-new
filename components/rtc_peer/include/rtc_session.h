@@ -58,6 +58,13 @@ typedef struct {
     /* 浏览器最近一次 REMB 带宽估计 (bps), 0 = 未收到。
      * Chrome 约每 1~2 秒发一次, 是判断「链路能给多少带宽」的第一手信号。 */
     uint32_t remb_bps;
+    /* 浏览器 RR (RTCP PT=201) 里的接收质量。
+     * ⚠️ 这是设备端唯一能看到的「空口真实丢包」信号 —— ENOBUFS 经 esp_hosted 被吞掉,
+     * 编码器/发送队列丢帧也只反映本地拥塞。ABR 必须靠它 (V821 同样用 RR fraction)。 */
+    uint32_t rr_frac_lost;   /* 最近一个 RR 报告的丢包率 (0~255, 即 fraction × 256) */
+    uint32_t rr_cum_lost;    /* RR 报告里的累计丢包数 */
+    uint32_t rr_count;       /* 收到的 RR 数量 (0 表示对端没发 RR) */
+    uint32_t rr_jitter_us;   /* RR 报告的到达间隔抖动 */
     uint32_t drop;
     uint32_t tx_err;
     uint32_t ice_pairs;

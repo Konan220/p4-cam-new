@@ -294,6 +294,9 @@ int app_config_save(const app_config_t *cfg, const char *path)
     fprintf(fp, "tf_card_enabled=%d\ntf_card_mount_point=%s\ntf_card_device=%s\ntf_card_fs_type=%s\n",
         cfg->tf_card_enabled, cfg->tf_card_mount_point, cfg->tf_card_device, cfg->tf_card_fs_type);
     fprintf(fp, "led_gpio=%d\n", cfg->led_gpio);
+    /* B6.1 唯一配置源: 这三项能解析也必须能写回, 否则运行期改动重启即丢。 */
+    fprintf(fp, "mqtt_ws_url=%s\nice_candidate_type=%d\nvideo_use_h264=%d\n",
+        cfg->mqtt_ws_url, cfg->ice_candidate_type, cfg->video_use_h264);
     fclose(fp);
     return 0;
 }

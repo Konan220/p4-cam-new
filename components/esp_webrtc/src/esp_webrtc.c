@@ -29,6 +29,7 @@
 #include <sys/time.h>
 #include <sys/param.h>
 #include "esp_log.h"
+#include "esp_heap_caps.h"
 #include "media_lib_os.h"
 #include "esp_timer.h"
 #include "esp_webrtc.h"
@@ -41,6 +42,7 @@
 /* 自研 rtc_peer (移植自 p4cam): 信令已由 mqtt_signal 路由, 这里只用它的链路状态与
  * 媒体发送出口; esp_peer 仍会被创建但不再用于媒体 (方便失败时回退)。 */
 #include "rtc_link.h"
+#include "bles.h"     /* 播放门控: 停止/恢复 BLE 广播 (C5 的 BLE 与 WiFi 共用射频) */
 static bool s_rtc_link_up = false;   /* 上一轮的链路状态 (用于进/出会话的边缘触发) */
 #endif
 
@@ -139,6 +141,9 @@ typedef struct {
     uint8_t  vid_recv_num;
     uint32_t vid_send_block;   /* esp_peer_send_video 返回 WOULD_BLOCK (send_pool 满, 丢帧) 次数 */
     uint32_t vid_send_fail;    /* 其他发送错误次数 */
+    uint32_t vid_skip_notconn; /* can_send=false 且链路未连 (锁竞争/未就绪) 丢帧数 */
+    uint32_t skip_lock_busy;   /* 诊断: 连接判定失败的锁竞争次数 (累计值) */
+    uint32_t skip_no_sess;     /* 诊断: 连接判定失败的无会话次数 (累计值) */
     uint64_t vid_send_time_us; /* esp_peer_send_video 累计耗时 (诊断: 发送是否变慢) */
     uint32_t vid_send_times;   /* 计时次数 */
 } webrtc_t;
@@ -179,6 +184,10 @@ extern int udp_tx_enobufs(void);
 #define ABR_CLEAN_WINS       3     /* 连续 3 个干净窗口 (15s) 才试探加回
                                     * (原 6 = 30s, 降档后回升太慢) */
 #define ABR_WARMUP_MS        6000  /* 建连后 6s 暖机: 建连瞬态本来就会撑队列 */
+/* 码率变更冷却: esp_h264 重配码率要拿编码锁 (单帧 34~36ms, 40ms 预算只剩 4ms),
+ * 重配期间必须挡住喂帧任务 -> 发送间隔出现 100ms 级空洞。实测 ABR 每 5s 改一次
+ * 码率时 VID 30s 的 gapmax 达 98~185ms; 把变更频率压到 10s 以上一档。 */
+#define ABR_CHANGE_HOLD_MS   10000
 #define ABR_MIN_BITRATE      (600 * 1024)   /* 硬下限: 1080p25 再低只是糊 */
 #define ABR_ARM_MAX          (3072 * 1024)  /* 武装值封顶, 之后靠干净窗口慢慢探上去 */
 
@@ -186,9 +195,20 @@ static uint32_t s_ab_cur;          /* 当前码率 */
 static uint32_t s_ab_ceiling;      /* 上限 = 应用层目标码率 (0 = 需重新武装) */
 static int      s_ab_clean_wins;   /* 连续干净窗口计数 */
 static int64_t  s_ab_armed_ms;     /* 本次武装时刻 (暖机起点) */
+static int64_t  s_ab_last_change_ms; /* 上次码率变更时刻 (变更冷却用) */
 static uint32_t s_ab_enobufs;      /* 上次采样的 ENOBUFS 累计值 */
 static uint32_t s_ab_drops;        /* 上次采样的丢帧累计值 */
+static uint32_t s_ab_nack;         /* 上次采样的视频 NACK 累计值 (算 NACK/s) */
 static int64_t  s_last_vid_send_ms;/* 最近一次真正发出视频帧的时刻 (判"有人在看") */
+static bool     s_vid_frame_ready;  /* 上一轮取到了视频帧 -> 发送循环不必 sleep */
+/* 视频帧发送间隔的最大值 (µs), 每 30s 汇总后清零。用于区分「设备侧停发」与
+ * 「接收端静默丢包」: 30s 的 get/ok 汇总看不出"停 4s 再补发"(总数仍是 750)。 */
+volatile int64_t g_vid_gapmax_us;
+/* 单帧发送耗时最大值 (µs) 与发生时的帧大小: gapmax 是"完成到完成"的间隔,
+ * 单帧发送本身变慢也会算进 gapmax。配合 h264_direct 的 pgap (入队间隔, 实测
+ * 只有 48ms) 就能判定空洞出在编码侧还是发送侧。 */
+static int64_t g_vid_sndmax_us;
+static uint32_t g_vid_sndmax_size;
 
 static uint32_t abr_floor(uint32_t ceiling)
 {
@@ -229,6 +249,7 @@ static void abr_step(webrtc_t *rtc, int64_t now_ms)
         s_ab_cur = (ceiling > ABR_ARM_MAX) ? ABR_ARM_MAX : ceiling;
         s_ab_clean_wins = 0;
         s_ab_armed_ms = now_ms;
+        s_ab_last_change_ms = now_ms;
         v4l2_m2m_set_bitrate((int)s_ab_cur);
         ESP_LOGI(TAG, "ABR armed: ceiling=%ukbps start=%ukbps floor=%ukbps",
                  (unsigned)(ceiling / 1024), (unsigned)(s_ab_cur / 1024),
@@ -244,34 +265,81 @@ static void abr_step(webrtc_t *rtc, int64_t now_ms)
         return;
     }
 
-    if (enobufs_d >= ABR_PRESSURE_ENOBUFS || drops_d >= ABR_PRESSURE_DROPS) {
-        /* 快降 ×3/4 */
+    /* ---- 主控制信号: 接收端 RR 的真实丢包率 + NACK 速率 (V821 的做法) ----
+     * ⚠️ 之前 ABR 只看 ENOBUFS 和本地丢帧, 而 ENOBUFS 经 esp_hosted 被 C5 吞掉、
+     *    本地队列也没丢 —— 于是链路已经在丢包了 ABR 还一无所知, 干看着画质掉。
+     *    RR 是设备端唯一能拿到的空口真实丢包反馈。 */
+    uint32_t rr_frac = 0, rr_cnt = 0;
+    rtc_link_rr_stats(&rr_frac, NULL, &rr_cnt, NULL);
+    uint32_t frac_pct = rr_frac * 100 / 256;         /* 0~255 -> 百分比 */
+    uint32_t nack_now = rtc_link_nack_count();
+    uint32_t nack_d = (nack_now >= s_ab_nack) ? (nack_now - s_ab_nack) : 0;
+    s_ab_nack = nack_now;
+    uint32_t nack_per_s = nack_d / 5;                /* 5s 窗口 -> 每秒 */
+    uint32_t floor = abr_floor(s_ab_ceiling);
+    bool heavy = (frac_pct >= 8) || (nack_per_s >= 25) || (enobufs_d >= ABR_PRESSURE_ENOBUFS);
+    bool light = (frac_pct >= 2) || (nack_per_s >= 10);
+    (void)drops_d;
+
+    if (heavy || light) {
         s_ab_clean_wins = 0;
-        uint32_t floor = abr_floor(s_ab_ceiling);
-        if (s_ab_cur > floor) {
-            uint32_t next = s_ab_cur - s_ab_cur / 4;
+        if (s_ab_cur > floor && now_ms - s_ab_last_change_ms >= ABR_CHANGE_HOLD_MS) {
+            uint32_t next = heavy ? (s_ab_cur - s_ab_cur / 4)      /* 快降 ×3/4 */
+                                  : (s_ab_cur - s_ab_cur * 7 / 100); /* 慢降 ×0.93 */
             if (next < floor) {
                 next = floor;
             }
             s_ab_cur = next;
+            s_ab_last_change_ms = now_ms;
             v4l2_m2m_set_bitrate((int)s_ab_cur);
-            ESP_LOGW(TAG, "ABR down -> %ukbps (enobufs+%u drop+%u)",
-                     (unsigned)(s_ab_cur / 1024), (unsigned)enobufs_d, (unsigned)drops_d);
+            ESP_LOGW(TAG, "ABR down -> %ukbps (rr=%u%% nack=%u/s enobufs+%u rr_cnt=%u %s)",
+                     (unsigned)(s_ab_cur / 1024), (unsigned)frac_pct, (unsigned)nack_per_s,
+                     (unsigned)enobufs_d, (unsigned)rr_cnt, heavy ? "fast" : "slow");
         }
     } else if (s_ab_cur < s_ab_ceiling) {
         /* 慢升 ×5/4 (试探) */
-        if (++s_ab_clean_wins >= ABR_CLEAN_WINS) {
+        if (++s_ab_clean_wins >= ABR_CLEAN_WINS &&
+            now_ms - s_ab_last_change_ms >= ABR_CHANGE_HOLD_MS) {
             s_ab_clean_wins = 0;
             uint32_t next = s_ab_cur + s_ab_cur / 4;
             if (next > s_ab_ceiling) {
                 next = s_ab_ceiling;
             }
             s_ab_cur = next;
+            s_ab_last_change_ms = now_ms;
             v4l2_m2m_set_bitrate((int)s_ab_cur);
             ESP_LOGI(TAG, "ABR probe up -> %ukbps", (unsigned)(s_ab_cur / 1024));
         }
     } else {
         s_ab_clean_wins = 0;
+    }
+
+    /* REMB 只做「上限」, 且下限锁在本档地板。Chrome 的 REMB 会随着我们降码率一起
+     * 往下收敛, 无下限地跟它会把 1080p 一路压到 600k 以下 (实测 avg 1.7KB/帧,
+     * 画面直接糊掉, 而链路丢包只有 0.02%)。所以它只能把我们压到 abr_floor。
+     * ⚠️ 2026-11-28: REMB 必须过滤掉荒谬值 + 变更需冷却。
+     *   实测 LAN 直连 (RR 报告 fl=0.00%、累计丢包 2 包/30s) 时 Chrome 的 REMB 仍在
+     *   5k ~ 4.6M 之间乱跳, 每 5s 一次 "remb cap" -> 编码器每 5s 重配一次码率。
+     *   esp_h264 的码率重配要拿编码锁 (单帧 34~36ms, 只剩 4ms 余量), 重配期间
+     *   喂帧任务被挡住 -> 发送间隔出现 100~180ms 的空洞 (VID 30s 的 gapmax),
+     *   之后集中补发, 后到的帧超过浏览器抖动缓冲被整帧丢弃。
+     *   做法: 低于 800kbps 的估计直接忽略 (物理上不可能是有效估计), 且每次改码率
+     *   后 10s 内不再改, 把重配频率从 5s 一次降到 10s 以上一次。 */
+    uint32_t remb = rtc_link_remb_bps();
+    if (remb > 800000) {
+        uint32_t cap = remb / 100 * 95;
+        uint32_t floor_now = abr_floor(s_ab_ceiling);
+        if (cap < floor_now) {
+            cap = floor_now;
+        }
+        if (cap < s_ab_cur - s_ab_cur / 32 && now_ms - s_ab_last_change_ms >= ABR_CHANGE_HOLD_MS) {
+            s_ab_cur = cap;
+            s_ab_last_change_ms = now_ms;
+            v4l2_m2m_set_bitrate((int)s_ab_cur);
+            ESP_LOGW(TAG, "ABR remb cap -> %ukbps (remb=%ukbps floor=%ukbps)",
+                     (unsigned)(s_ab_cur / 1024), (unsigned)(remb / 1024),
+                     (unsigned)(floor_now / 1024));
+        }
     }
 }
 #endif /* CONFIG_ESP_WEBRTC_VIDEO_ENC_DIRECT */
@@ -330,7 +398,9 @@ static void _media_send(void *ctx)
         uint8_t *m2m_data = NULL;
         int m2m_size = 0;
         uint32_t m2m_pts = 0;
+        s_vid_frame_ready = false;
         if (v4l2_m2m_get_frame(&m2m_data, &m2m_size, &m2m_pts) == 0) {
+            s_vid_frame_ready = true;   /* 取到了 -> 发送循环下一轮不必 sleep */
             rtc->vid_get_num++;   /* 取帧成功 (不代表已发出; ok 只统计 send 成功) */
             /* 检测 H.264 帧是否为 IDR (Annex B, 扫全帧找 NAL type 5) */
             bool frame_is_idr = (m2m_data != NULL) ? frame_contains_idr(m2m_data, m2m_size) : false;
@@ -365,13 +435,21 @@ static void _media_send(void *ctx)
 #if CONFIG_RTC_PEER_USE
                 /* rtc_link_send_video: 非阻塞, 会话重建期间直接返回非 0 (丢本帧) */
                 int sret = (rtc_link_send_video((const uint8_t *)video_send_frame.data,
-                                                video_send_frame.size) == 0)
+                                                video_send_frame.size,
+                                                video_send_frame.pts) == 0)
                            ? ESP_PEER_ERR_NONE : ESP_PEER_ERR_WOULD_BLOCK;
 #else
                 int sret = esp_peer_send_video(rtc->pc, &video_send_frame);
 #endif
                 rtc->vid_send_time_us += (uint64_t)(esp_timer_get_time() - t0);
                 rtc->vid_send_times++;
+                {
+                    int64_t sd = esp_timer_get_time() - t0;
+                    if (sd > g_vid_sndmax_us) {
+                        g_vid_sndmax_us = sd;
+                        g_vid_sndmax_size = (uint32_t)m2m_size;
+                    }
+                }
                 if (sret == ESP_PEER_ERR_WOULD_BLOCK) {
 #if CONFIG_RTC_PEER_USE
                     /* rtc_peer: 发送出口本身已是非阻塞 (会话重建/拥塞时丢本帧),
@@ -399,6 +477,19 @@ static void _media_send(void *ctx)
                     rtc->vid_send_num++;
                     rtc->vid_send_size += m2m_size;
                     s_last_sent_idr = frame_is_idr;
+                    /* 发送间隔最大值: 唯一能区分「设备侧卡住」与「接收端静默丢包」的证据。
+                     * 30s 的 get/ok 汇总看不出「停 4s 再补发」——补发后总数仍是 750。 */
+                    {
+                        static int64_t s_prev_send_us;
+                        int64_t now_us = esp_timer_get_time();
+                        if (s_prev_send_us != 0) {
+                            int64_t g = now_us - s_prev_send_us;
+                            if (g > g_vid_gapmax_us) {
+                                g_vid_gapmax_us = g;
+                            }
+                        }
+                        s_prev_send_us = now_us;
+                    }
                     if (!s_first_frame_logged) {
                         s_first_frame_logged = true;
                         ESP_LOGI(TAG, "first frame sent after connect: %lldms size=%d idr=%d send=%lldus",
@@ -410,6 +501,15 @@ static void _media_send(void *ctx)
                         ESP_LOGI(TAG, "first IDR sent after connect: %lldms size=%d",
                                  (long long)((esp_timer_get_time() - s_conn_us) / 1000), m2m_size);
                     }
+                }
+            } else if (m2m_data != NULL) {
+                /* can_send=false: 区分「链路未连」与「on_video_send 拒绝」。
+                 * 这一支原先完全没有计数, VID 30s 的 get 与 ok 差额无从定位。 */
+                if (!should_send) {
+                    rtc->vid_send_fail++;
+                } else {
+                    rtc->vid_skip_notconn++;
+                    rtc_link_conn_skip_stats(&rtc->skip_lock_busy, &rtc->skip_no_sess);
                 }
             }
             v4l2_m2m_put_frame();
@@ -425,13 +525,13 @@ void media_send_task(void *arg)
 {
     webrtc_t *rtc = (webrtc_t *)arg;
     ESP_LOGI(TAG, "media_send_task enter send_going=%d", rtc->send_going);
-    uint32_t win_num = 0, win_size = 0, win_block = 0, win_fail = 0, win_get = 0;
+    uint32_t win_num = 0, win_size = 0, win_block = 0, win_fail = 0, win_get = 0, win_skip = 0;
     uint64_t win_send_time = 0;
     uint32_t win_send_times = 0;
     uint32_t win_start = esp_log_timestamp();
     /* 30s 统计 (2026-10-20 修复文档): 汇总 6 个 5s 窗口 + ENOBUFS 增量 */
     uint32_t win30_start = win_start;
-    uint32_t win30_num = 0, win30_block = 0, win30_fail = 0, win30_enobufs = 0, win30_get = 0;
+    uint32_t win30_num = 0, win30_block = 0, win30_fail = 0, win30_enobufs = 0, win30_get = 0, win30_skip = 0;
     uint32_t win30_size = 0;
     uint64_t win30_send_time = 0;
     uint32_t win30_send_times = 0;
@@ -461,6 +561,9 @@ void media_send_task(void *arg)
                     ESP_LOGI(TAG, "[RTC] link up: active + fast_start (IDR)");
                     v4l2_m2m_set_active(true);
                     v4l2_m2m_fast_start(true);
+                    /* C5 的 BLE 与 WiFi 共用 2.4G 射频: 播放期间停广播, 让空口给视频
+                     * (已连接的 BLE 不断开; 停播后由下面的 link-down 分支恢复) */
+                    ble_adv_suppress(true);
                     /* 按实际路径下发码率档位 (弱符号: 由 webrtc_app 实现) */
                     extern void webrtc_app_on_rtc_link_up(void) __attribute__((weak));
                     if (webrtc_app_on_rtc_link_up != NULL) {
@@ -469,6 +572,7 @@ void media_send_task(void *arg)
                 } else {
                     ESP_LOGI(TAG, "[RTC] link down: encoder idle");
                     v4l2_m2m_set_active(false);
+                    ble_adv_suppress(false);
                 }
             }
         }
@@ -515,13 +619,21 @@ void media_send_task(void *arg)
             }
             s_last_block = rtc->vid_send_block;
         }
-        media_lib_thread_sleep(10);
+        /* ⚠️ 这里曾经无条件 sleep 10ms(1 tick)。HZ=100 时那是真实的 10ms 死时间,
+         * 叠加每帧发送的 13ms pacing, 单帧占用 24ms, 一旦遇到 IDR(15 包=27ms) 就
+         * 追不上 40ms 的帧周期 -> 帧队列满 -> qfull 持续增长(实测 30s 丢 14 帧)。
+         * 有帧待发时立刻继续发; 队列真空时等编码器推帧的信号量 (不是固定 sleep),
+         * 否则每帧都会额外叠最多 10ms 的延迟抖动 -> Chrome jitter buffer 涨到 70ms+。 */
+        if (!s_vid_frame_ready) {
+            v4l2_m2m_wait_frame(10);
+        }
         /* 5s 窗口统计: 实测编码/发送 fps, 帧大小, send_pool 满丢帧数 */
         win_num += rtc->vid_send_num;
         win_get += rtc->vid_get_num;
         win_size += rtc->vid_send_size;
         win_block += rtc->vid_send_block;
         win_fail += rtc->vid_send_fail;
+        win_skip += rtc->vid_skip_notconn;
         win_send_time += rtc->vid_send_time_us;
         win_send_times += rtc->vid_send_times;
         rtc->vid_send_num = 0;
@@ -529,6 +641,7 @@ void media_send_task(void *arg)
         rtc->vid_send_size = 0;
         rtc->vid_send_block = 0;
         rtc->vid_send_fail = 0;
+        rtc->vid_skip_notconn = 0;
         rtc->vid_send_time_us = 0;
         rtc->vid_send_times = 0;
         uint32_t now = esp_log_timestamp();
@@ -550,6 +663,7 @@ void media_send_task(void *arg)
                 win30_num += win_num;
                 win30_get += win_get;
                 win30_block += win_block;
+                win30_skip += win_skip;
                 win30_fail += win_fail;
                 win30_size += win_size;
                 win30_send_time += win_send_time;
@@ -566,15 +680,21 @@ void media_send_task(void *arg)
                     } else {
                         snprintf(snd_buf, sizeof(snd_buf), "n/a");
                     }
-                    ESP_LOGI(TAG, "VID 30s: get=%u ok=%u (%.1ffps) block=%u fail=%u enobufs=%u "
-                                  "snd=%s size=%uB/f rc_budget=%dk",
+                    ESP_LOGI(TAG, "VID 30s: get=%u ok=%u (%.1ffps) block=%u fail=%u skip=%u (lb=%u ns=%u) enobufs=%u "
+                                  "snd=%s size=%uB/f rc_budget=%dk gapmax=%lldus sndmax=%lldus/%uB",
                              (unsigned)win30_get,
                              (unsigned)win30_num,
                              (float)win30_num * 1000.0f / (float)dt30,
-                             (unsigned)win30_block, (unsigned)win30_fail,
+                             (unsigned)win30_block, (unsigned)win30_fail, (unsigned)win30_skip,
+                             (unsigned)rtc->skip_lock_busy, (unsigned)rtc->skip_no_sess,
                              (unsigned)win30_enobufs, snd_buf,
                              win30_num ? win30_size / win30_num : 0,
-                             v4l2_m2m_get_bitrate() / 1024);
+                             v4l2_m2m_get_bitrate() / 1024,
+                             (long long)g_vid_gapmax_us,
+                             (long long)g_vid_sndmax_us, (unsigned)g_vid_sndmax_size);
+                    g_vid_gapmax_us = 0;
+                    g_vid_sndmax_us = 0;
+                    g_vid_sndmax_size = 0;
 #if CONFIG_ESP_WEBRTC_VIDEO_ENC_DIRECT
                     /* ABR 状态必须是 LOGI: release 固件 CONFIG_LOG_MAXIMUM_LEVEL=3,
                      * LOGD 会被编译期裁掉, 现场就无法判断控制环到底在不在跑。 */
@@ -582,9 +702,59 @@ void media_send_task(void *arg)
                              (unsigned)(s_ab_cur / 1024), (unsigned)(s_ab_ceiling / 1024),
                              (unsigned)(abr_floor(s_ab_ceiling) / 1024), s_ab_clean_wins,
                              (esp_timer_get_time() / 1000 - s_last_vid_send_ms) > 3000);
+                    /* 接收侧真值 (浏览器 RR + NACK + 重传): 这是唯一不受本机日志影响的
+                     * 空口质量证据 —— packetsLost 低但 NACK/重传高 = 包到了但到得太晚,
+                     * 浏览器帧重组超时丢帧 (表现为 framesReceived 低于 25fps)。 */
+                    {
+                        static uint32_t s_last_nack = 0, s_last_retx_ok = 0, s_last_retx_miss = 0;
+                        static uint32_t s_last_pli = 0, s_last_txf = 0, s_last_txp = 0;
+                        uint32_t fl = 0, cl = 0, rn = 0, jit = 0, rtx_ok = 0, rtx_miss = 0;
+                        uint32_t rtx_future = 0, rtx_old = 0, txf = 0, txp = 0;
+                        rtc_link_rr_stats(&fl, &cl, &rn, &jit);
+                        rtc_link_retx_stats(&rtx_ok, &rtx_miss, &rtx_future, &rtx_old);
+                        rtc_link_tx_counters(&txf, &txp);
+                        uint32_t nk = rtc_link_nack_count();
+                        uint32_t pl = rtc_link_pli_count();
+                        uint32_t rl_lim = 0, rl_nf = 0, rl_back = 0;
+                        rtc_link_retx_stats_alt(&rl_lim, &rl_nf, &rl_back);
+                        static uint32_t s_last_lim = 0, s_last_nf = 0;
+                        ESP_LOGI(TAG, "RX 30s: rr=%u fl=%.2f%% cum=%u jit=%ums nack=+%u "
+                                      "retx=+%u/+%u (miss%u f%u o%u lim+%u nf+%u back%u) pli=+%u remb=%uk "
+                                      "tx=+%uf/+%up",
+                                 (unsigned)rn, (double)fl * 100.0 / 256.0, (unsigned)cl,
+                                 (unsigned)(jit / 90), (unsigned)(nk - s_last_nack),
+                                 (unsigned)(rtx_ok - s_last_retx_ok),
+                                 (unsigned)(rtx_miss - s_last_retx_miss), (unsigned)rtx_miss,
+                                 (unsigned)rtx_future, (unsigned)rtx_old,
+                                 (unsigned)(rl_lim - s_last_lim), (unsigned)(rl_nf - s_last_nf),
+                                 (unsigned)rl_back,
+                                 (unsigned)(pl - s_last_pli),
+                                 (unsigned)(rtc_link_remb_bps() / 1024),
+                                 (unsigned)(txf - s_last_txf), (unsigned)(txp - s_last_txp));
+                        s_last_nack = nk;
+                        s_last_retx_ok = rtx_ok;
+                        s_last_retx_miss = rtx_miss;
+                        s_last_lim = rl_lim;
+                        s_last_nf = rl_nf;
+                        s_last_pli = pl;
+                        s_last_txf = txf;
+                        s_last_txp = txp;
+                        /* 内存台账 (产品约束: 视频应用 PSRAM 占用 <= 16MB)。
+                         * psram_used = 32MB - free, 含 V4L2 采集缓冲/发送池/编码输出/
+                         * 重传缓存/lwIP/esp_hosted/BLE 等全部 PSRAM 消费者。 */
+                        size_t pf = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+                        size_t pm = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM);
+                        size_t pt = heap_caps_get_total_size(MALLOC_CAP_SPIRAM);
+                        size_t inf = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+                        ESP_LOGI(TAG, "MEM 30s: psram_total=%uKB free=%uKB maxblk=%uKB "
+                                      "used=%uKB int_free=%uKB",
+                                 (unsigned)(pt / 1024), (unsigned)(pf / 1024),
+                                 (unsigned)(pm / 1024), (unsigned)((pt - pf) / 1024),
+                                 (unsigned)(inf / 1024));
+                    }
 #endif
                     win30_start = now;
-                    win30_num = win30_block = win30_fail = win30_enobufs = win30_get = 0;
+                    win30_num = win30_block = win30_fail = win30_enobufs = win30_get = win30_skip = 0;
                     win30_size = 0;
                     win30_send_time = 0;
                     win30_send_times = 0;
@@ -597,7 +767,7 @@ void media_send_task(void *arg)
                      win_send_times ? (double)win_send_time / (double)win_send_times : 0.0,
                      v4l2_m2m_get_bitrate());
             win_start = now;
-            win_num = win_get = win_size = win_block = win_fail = 0;
+            win_num = win_get = win_size = win_block = win_fail = win_skip = 0;
             win_send_time = 0;
             win_send_times = 0;
         }

@@ -18,15 +18,69 @@
 // 服务句柄数量
 #define NUM_HANDLES 6 // 增加1个用于CCC描述符
 
-// 广播参数
+/* 广播参数
+ * ⚠️ 广播间隔从 0x20~0x40 (20~40ms) 放宽到 0x100~0x200 (160~320ms):
+ *    C5 的 WiFi(2.4G) 与 BLE 共用同一套射频, 20~40ms 一次、每个广播事件还要
+ *    在 3 个信道各发一包, 会持续抢走空口 —— 实测空闲状态下 ping 平均 24~30ms、
+ *    峰値 70ms 且呈阶梯状 (0% 丢包但 RTT 在 2ms↔70ms 抖动), 视频一会一卡。
+ *    BLE 仍常开、仍可被发现/连接 (最坏发现时间 40ms -> 320ms), 但空口占用降到
+ *    约 1/8。将来要做快速配网, 可在配网窗口内临时调回短间隔。 */
 static esp_ble_adv_params_t adv_params = {
-    .adv_int_min = 0x20,
-    .adv_int_max = 0x40,
+    .adv_int_min = 0x400,     /* 640ms: 只为「可被发现」，不参与任何实时业务 */
+    .adv_int_max = 0x800,     /* 1280ms */
     .adv_type = ADV_TYPE_IND,
     .own_addr_type = BLE_ADDR_TYPE_PUBLIC,
-    .channel_map = ADV_CHNL_ALL,
+    /* ⚠️ 只广播 37 信道: C5 的 BLE 与 WiFi 共用同一个 2.4G 射频, 三信道轮播会让
+     * 射频在 37/38/39 与 WiFi 业务信道之间反复切换, 在 WiFi 侧表现为周期性
+     * 20~70ms 的发送空窗 (实测 LAN 内 RTT 双峰 2↔70ms、浏览器大量 NACK 但 RR
+     * 报 fraction lost=0, 即"没丢只是迟到")。单信道广播把切换次数降到 1/3。 */
+    .channel_map = ADV_CHNL_37,
     .adv_filter_policy = ADV_FILTER_ALLOW_SCAN_ANY_CON_ANY,
 };
+
+/* ---- 广播门控 (与 V821 相同的策略) ----
+ * C5 的 BLE 与 WiFi 共用一个 2.4G 射频, 任何广播事件都会在 WiFi 侧制造发送空窗。
+ * 所以: 视频播放期间停止广播, 停播后自动恢复; **已建立的 BLE 连接不受影响**
+ * (stop_advertising 只影响"能否被新主机发现", 不会断开已有连接)。
+ * 所有重启广播的路径 (GAP 初始化完成 / 连接断开 / 主动 start) 都必须走
+ * ble_adv_maybe_start(), 否则播放中会被这些回调重新打开。 */
+static volatile bool s_adv_suppressed;   /* true = 视频播放中, 不允许广播 */
+static volatile bool s_adv_running;      /* 驱动层当前是否在广播 */
+
+static void ble_adv_maybe_start(void)
+{
+    if (s_adv_suppressed || s_adv_running) {
+        return;
+    }
+    esp_err_t r = esp_ble_gap_start_advertising(&adv_params);
+    if (r == ESP_OK) {
+        s_adv_running = true;
+    } else {
+        ESP_LOGW(TAG, "start advertising failed: %s", esp_err_to_name(r));
+    }
+}
+
+void ble_adv_suppress(bool suppress)
+{
+    if (suppress == s_adv_suppressed) {
+        return;   /* 幂等: 每条链路状态边沿都会被调一次 */
+    }
+    s_adv_suppressed = suppress;
+    if (suppress) {
+        esp_err_t r = esp_ble_gap_stop_advertising();
+        s_adv_running = false;
+        ESP_LOGI(TAG, "视频播放中 -> 停止 BLE 广播 (%s), 已连接的 BLE 保持不断",
+                 r == ESP_OK ? "ok" : esp_err_to_name(r));
+    } else {
+        ESP_LOGI(TAG, "播放结束 -> 恢复 BLE 广播");
+        ble_adv_maybe_start();
+    }
+}
+
+bool ble_adv_is_suppressed(void)
+{
+    return s_adv_suppressed;
+}
 
 // 获取 BLE 设备名称（每次生成，不存 NVS）
 const char *ble_get_device_name(void) {
@@ -245,8 +299,12 @@ static void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_
                     .set_scan_rsp = false,                                                // 非扫描响应
                     .include_name = false,                                                // 名称在扫描响应里
                     .include_txpower = true,                                              // 包含发射功率
-                    .min_interval = 0x0006,                                               // 最小广播间隔
-                    .max_interval = 0x000C,                                               // 最大广播间隔
+                    /* ⚠️ 这两个不是广播间隔, 而是 AD 里宣告的「首选从机连接间隔」
+                     * (Slave Connection Interval Range, 单位 1.25ms)。原来是 0x0006/0x000C
+                     * = 7.5~15ms, 手机会按这个极短间隔建连, 连接事件密集抢 2.4G 空口。
+                     * 改成 0x0050/0x00A0 = 100~200ms, 配网时延可接受, 空口让给视频。 */
+                    .min_interval = 0x0050,                                               // 首选连接间隔下限 100ms
+                    .max_interval = 0x00A0,                                               // 首选连接间隔上限 200ms
                     .appearance = 0x00,                                                   // 默认外观
                     .manufacturer_len = 8,                                                // 厂商数据长度(CID+MAC)
                     .p_manufacturer_data = mfr_data,                                      // 厂商数据
@@ -286,8 +344,8 @@ static void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_
                     break;
                 }
                 ESP_LOGI(TAG, "扫描响应数据配置成功");
-                // 开始广播
-                esp_ble_gap_start_advertising(&adv_params);
+                // 开始广播 (受视频播放门控)
+                ble_adv_maybe_start();
             }
             break;
 
@@ -358,7 +416,7 @@ static void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_
                 ble_event_t event = {.type = BLE_EVENT_DISCONNECTED};
                 ble_dev.event_cb(&event);
             }
-            esp_ble_gap_start_advertising(&adv_params);
+            ble_adv_maybe_start();   /* 受视频播放门控: 播放中不重开广播 */
             ESP_LOGI(TAG, "Device disconnected");
             break;
 
@@ -439,7 +497,7 @@ void ble_init(ble_event_callback_t callback) {
 
 // 开始广播
 void ble_start_advertising(void) {
-    esp_ble_gap_start_advertising(&adv_params);
+    ble_adv_maybe_start();
 }
 
 // 停止广播
