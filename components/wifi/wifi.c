@@ -8,6 +8,9 @@
 
 // 用于跟踪重连次数
 static int s_retry_num = 0;
+// STA 是否处于「连接尝试中」（已发起 esp_wifi_connect，尚未收到 CONNECTED/DISCONNECTED）
+// 配网扫描前据此判断是否需要主动中断旧连接
+static volatile bool s_sta_connecting = false;
 // FreeRTOS 事件组用于在应用程序任务中传递事件
 static EventGroupHandle_t s_wifi_event_group;
 // 新增：全局回调函数指针声明
@@ -93,8 +96,8 @@ static void send_scan_done(void) {
     s_scan_chan = 0;
 }
 
-// 启动下一个信道扫描
-static void scan_next_channel(void) {
+// 启动当前信道的主动扫描（不结束扫描流程，供失败重试）
+static esp_err_t scan_start_current_channel(void) {
     wifi_scan_config_t scan_cfg = {
         .ssid = NULL,
         .bssid = NULL,
@@ -103,7 +106,12 @@ static void scan_next_channel(void) {
         .scan_type = WIFI_SCAN_TYPE_ACTIVE,
         .scan_time = { .active = { .min = 80, .max = 200 } }, // 每信道更快
     };
-    esp_err_t ret = esp_wifi_scan_start(&scan_cfg, false);
+    return esp_wifi_scan_start(&scan_cfg, false);
+}
+
+// 启动下一个信道扫描（SCAN_DONE 回调路径：失败即结束本次扫描）
+static void scan_next_channel(void) {
+    esp_err_t ret = scan_start_current_channel();
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "信道 %d 扫描启动失败: %s", s_scan_chan, esp_err_to_name(ret));
         send_scan_done(); // 失败也结束本次扫描
@@ -142,6 +150,7 @@ static void event_handler(void *arg, esp_event_base_t event_base, int32_t event_
             /* 频段交给 C5 自动选择（默认 AUTO 双频）：
              * 此处不切 band mode（切换会重启 STA 并让 esp_hosted 事件状态机失步）。 */
             esp_wifi_connect();
+            s_sta_connecting = true;
             // 通知连接开始
             if (s_wifi_callback) {
                 s_wifi_callback(WIFI_EVENT_CONNECTING, NULL);
@@ -154,12 +163,18 @@ static void event_handler(void *arg, esp_event_base_t event_base, int32_t event_
              * 2=AUTH_EXPIRE / 8=ASSOC_LEAVE / 205=CONNECTION_FAIL */
             ESP_LOGW(TAG, "断开原因: reason=%d", disc->reason);
         }
+        /* 配网扫描可能正在等「旧连接已断开」这个事件 */
+        s_sta_connecting = false;
+        if (s_wifi_event_group) {
+            xEventGroupSetBits(s_wifi_event_group, WIFI_DISCONNECTED_BIT);
+        }
         /* 配网模式（BLE who 触发）：不再自动重连旧 WiFi，避免干扰配网 */
         if (s_stop_reconnect) {
             ESP_LOGI(TAG, "配网模式：已停止自动重连");
         } else if (s_retry_num < EXAMPLE_ESP_MAXIMUM_RETRY) {
             s_retry_num++;
             esp_wifi_connect();
+            s_sta_connecting = true;
             ESP_LOGI(TAG, "重连尝试 %d/%d", s_retry_num, EXAMPLE_ESP_MAXIMUM_RETRY);
             if (s_wifi_callback) {
                 s_wifi_callback(WIFI_EVENT_CONNECTING, NULL);
@@ -180,6 +195,7 @@ static void event_handler(void *arg, esp_event_base_t event_base, int32_t event_
         ip_event_got_ip_t *event = (ip_event_got_ip_t *)event_data;
         ESP_LOGI(TAG, "获得IP地址:" IPSTR, IP2STR(&event->ip_info.ip));
         s_retry_num = 0;
+        s_sta_connecting = false;
         xEventGroupSetBits(s_wifi_event_group, WIFI_CONNECTED_BIT);
 
         /* 打印实际连接信道/RSSI（判断是否真的落在 5G） */
@@ -271,6 +287,36 @@ static void event_handler(void *arg, esp_event_base_t event_base, int32_t event_
 }
 
 /* ==================== WiFi 扫描（配网用） ==================== */
+/* 配网扫描前置：中断仍在进行的旧连接尝试。
+ * 只停自动重连（s_stop_reconnect）不会打断已发起的 4-way 握手：密码错时它会持续
+ * 十余秒，期间 esp_wifi_scan_start() 被驱动以 ESP_ERR_WIFI_STATE 拒绝
+ * （日志表现为「信道 N 扫描启动失败: ESP_ERR_WIFI_STATE」）。
+ * 这里主动 disconnect 并等 STA_DISCONNECTED，保证扫描立即就绪。 */
+static void wifi_abort_sta_connection(void) {
+    if (!s_wifi_driver_inited || !wifi_initialized || s_wifi_event_group == NULL) {
+        return;
+    }
+    wifi_ap_record_t ap = {0};
+    bool associated = (esp_wifi_sta_get_ap_info(&ap) == ESP_OK);
+    if (!associated && !s_sta_connecting) {
+        return; // 空闲状态，无需中断
+    }
+
+    xEventGroupClearBits(s_wifi_event_group, WIFI_DISCONNECTED_BIT);
+    esp_err_t err = esp_wifi_disconnect();
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "中断旧 WiFi 连接失败: %s", esp_err_to_name(err));
+        return;
+    }
+    EventBits_t bits = xEventGroupWaitBits(s_wifi_event_group, WIFI_DISCONNECTED_BIT,
+                                           pdTRUE, pdFALSE, pdMS_TO_TICKS(1000));
+    if (bits & WIFI_DISCONNECTED_BIT) {
+        ESP_LOGI(TAG, "配网模式：旧 WiFi 连接已中断");
+    } else {
+        ESP_LOGW(TAG, "配网模式：等待 WiFi 断开超时，继续尝试扫描");
+    }
+}
+
 esp_err_t wifi_scan_aps(wifi_scan_result_callback_t cb) {
     if (cb == NULL) return ESP_ERR_INVALID_ARG;
     s_scan_cb = cb;
@@ -312,8 +358,27 @@ esp_err_t wifi_scan_aps(wifi_scan_result_callback_t cb) {
     /* 频段保持驱动默认 AUTO（2.4G+5G），不做任何切换：
      * 运行期调用 esp_wifi_set_band_mode() 会重启 STA，导致 esp_hosted 事件状态机失步。 */
 
-    /* 发起分信道主动扫描（从信道 1 开始；每个信道 SCAN_DONE 后立即回传并自动下一信道） */
-    scan_next_channel();
+    /* 进入配网扫描：停自动重连 + 中断仍在进行的旧连接，
+     * 否则驱动在旧连接过渡期会以 ESP_ERR_WIFI_STATE 拒绝扫描。 */
+    s_stop_reconnect = true;
+    wifi_abort_sta_connection();
+
+    /* 发起分信道主动扫描（从信道 1 开始；每个信道 SCAN_DONE 后立即回传并自动下一信道）。
+     * 过渡态下 scan_start 仍可能返回 ESP_ERR_WIFI_STATE，短重试几次再放弃。 */
+    esp_err_t ret = ESP_FAIL;
+    for (int attempt = 1; attempt <= 3; attempt++) {
+        ret = scan_start_current_channel();
+        if (ret != ESP_ERR_WIFI_STATE) break;
+        if (attempt < 3) {
+            ESP_LOGW(TAG, "信道 %d 扫描暂不可用(ESP_ERR_WIFI_STATE)，150ms 后重试", s_scan_chan);
+            vTaskDelay(pdMS_TO_TICKS(150));
+        }
+    }
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "信道 %d 扫描启动失败: %s", s_scan_chan, esp_err_to_name(ret));
+        send_scan_done(); // 失败也结束本次扫描（App 收到 wifi_list_done）
+        return ESP_OK;
+    }
     ESP_LOGI(TAG, "WiFi 分信道扫描已启动 (1~%d)", SCAN_END_CHANNEL);
     return ESP_OK;
 }
@@ -321,6 +386,20 @@ esp_err_t wifi_scan_aps(wifi_scan_result_callback_t cb) {
 void wifi_stop_auto_reconnect(void) {
     s_stop_reconnect = true;
     ESP_LOGI(TAG, "配网模式：停止 WiFi 自动重连");
+    /* 收到 BLE who 就要立刻打断旧连接尝试：只置标志不会中止 4-way 握手，
+     * 旧密码连接会再持续十余秒，把随后的配网扫描顶成 ESP_ERR_WIFI_STATE。 */
+    if (s_wifi_driver_inited && wifi_initialized) {
+        wifi_ap_record_t ap = {0};
+        bool busy = (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) || s_sta_connecting;
+        if (busy) {
+            esp_err_t err = esp_wifi_disconnect();
+            if (err == ESP_OK) {
+                ESP_LOGI(TAG, "配网模式：已中断进行中的 WiFi 连接");
+            } else if (err != ESP_ERR_WIFI_NOT_CONNECT) {
+                ESP_LOGW(TAG, "配网模式：中断 WiFi 连接失败: %s", esp_err_to_name(err));
+            }
+        }
+    }
 }
 
 // Wi-Fi 初始化函数

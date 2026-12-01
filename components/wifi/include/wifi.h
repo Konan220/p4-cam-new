@@ -21,8 +21,9 @@
 #define WIFI_NAME                 "DDY"    // 设备主机名的前缀（对齐 BLE 设备名前缀）
 
 // 事件组位定义
-#define WIFI_CONNECTED_BIT BIT0
-#define WIFI_FAIL_BIT      BIT1
+#define WIFI_CONNECTED_BIT    BIT0
+#define WIFI_FAIL_BIT         BIT1
+#define WIFI_DISCONNECTED_BIT BIT2   /* STA_DISCONNECTED 已到达（配网中断旧连接后等它） */
 
 typedef enum {
     WIFI_EVENT_CONNECTING,
