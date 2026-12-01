@@ -78,6 +78,15 @@ static uint8_t s_turn_ip[4] = { 118, 195, 165, 43 };   /* 生产环境（与 TUR
 
 static esp_webrtc_handle_t s_webrtc = NULL;
 static bool s_connected = false;
+/* ⚠️ 码率档位每个会话只定一次。
+ * webrtc_app_on_rtc_link_up() 在一条会话里可能被调用多次(重协商/链路回调重入),
+ * 而它判 relay 用的是 rtc_link debug 的 relay_path = rtc_session_is_relay()
+ * = last_send_relay —— 那是**逐包**刷新的标志: 首个媒体包发出前恒为 0, 之后翻 1,
+ * 走 Send Indication 回落时又会翻回 0。实测后果: 同一条 P2P 会话里档位先定成 3M,
+ * 再被一次重入改成 RELAY 的 1.25M, ABR 因此重新武装、码率从 3M 掉回 1.25M 重爬一遍。
+ * 首次调用时还没有媒体包, 判出来永远是 P2P —— 这正是期望的起手档, 真正的 relay
+ * 会话由 ABR 的 relay 粘连逻辑把动态上限压到 2M。 */
+static bool s_tier_applied = false;
 static int64_t s_last_conn_us = 0;   /* 最近一次 CONNECTED 时刻 (决定 join 重建等待) */
 static int  s_video_w = 1920, s_video_h = 1080, s_video_fps = 15;
     /* ⚠️ RTP 时钟铁律: vf 必须小于实际投递率 (esp_peer 预编译库 RTP 时钟驱动 bug).
@@ -207,14 +216,16 @@ static void webrtc_thread_scheduler(const char *thread_name, media_lib_thread_cf
     }
 }
 
-/* 码率分档 (2026-10-26 用户要求：**1080p 码率上限 2M**)
- *   原为 LAN 4M / 公网 P2P 2.5M / relay 1.75M；实测 2.4G 上行撑不住 4M（enobufs 堆积、
- *   丢包、MQTT 心跳超时），统一压到 2M 以内。
- *   LAN 直连 / 公网 P2P -> 2M（上限）；TURN relay (VPS 出口更紧) -> 1.75M。
- *   再弱的链路由 ABR 自动降档兜底（直连路径：下限 = ceiling×3/4（≥1M 时）且 ≥600k）。
- *   分辨率保持 1920x1080（s_video_w/h），只限码率，不动分辨率。 */
-#define LAN_BITRATE    (2 * 1024 * 1024)      /* 2M: 局域网直连（上限） */
-#define VIDEO_BITRATE  (2 * 1024 * 1024)      /* 2M: 公网 P2P */
+/* 码率分档 (2026-12-01 从 2M 抬到 3M)
+ *   历史: 2026-10-26 曾因 2.4G 上行撑不住 4M(enobufs 堆积/丢包/MQTT 心跳超时) 统一压到 2M。
+ *   抬回 3M 的依据(同一台设备、-O2 + 日志瘦身后实测): enobufs=0、sdio_write=1%、
+ *   pc_send=14%/单核、rtt 8~20ms、浏览器 REMB 报 2.0~3.7M，而编码器输出正好贴着
+ *   2M 预算(10.4KB/帧 ×25)，瓶颈已从链路变成档位本身。
+ *   只抬到 3M 而不是当年的 4M。分辨率保持 1920x1080，不动。
+ *   再弱的链路仍由 ABR 降档兜底(见 abr_floor: ceiling×3/4 但上夹 1.5M，所以 3M 档
+ *   在受压时能一路回到原来的 1.5M 水平，不会卡在比旧上限更高的位置)。 */
+#define LAN_BITRATE    (3 * 1024 * 1024)      /* 3M: 局域网直连（上限） */
+#define VIDEO_BITRATE  (3 * 1024 * 1024)      /* 3M: 公网 P2P */
 #define RELAY_BITRATE  (1280 * 1024)          /* 1.25M: TURN relay 连接 */
 
 static int webrtc_event_handler(esp_webrtc_event_t *event, void *ctx)
@@ -275,9 +286,11 @@ static int webrtc_event_handler(esp_webrtc_event_t *event, void *ctx)
         break;
     case ESP_WEBRTC_EVENT_DISCONNECTED:
         s_connected = false;
+        s_tier_applied = false;   /* 会话结束: 下次 link up 重新定档 */
         ESP_LOGI(TAG, "[EVT] WebRTC disconnected");
         break;
     case ESP_WEBRTC_EVENT_CONNECT_FAILED:
+        s_tier_applied = false;
         ESP_LOGW(TAG, "[EVT] WebRTC connect failed");
         break;
     default:
@@ -503,7 +516,7 @@ static void webrtc_app_task(void *arg)
 
     /* 4. MQTT 信令配置 */
     mqtt_signal_cfg_t sig_cfg = {0};
-    strncpy(sig_cfg.room_id, sa->room, sizeof(sig_cfg.room_id) - 1);
+    snprintf(sig_cfg.room_id, sizeof(sig_cfg.room_id), "%s", sa->room);
 
     /* 5. esp_webrtc 配置 (官方 API) */
     esp_webrtc_cfg_t cfg = {
@@ -681,6 +694,11 @@ void webrtc_app_on_rtc_link_up(void)
     if (s_webrtc == NULL) {
         return;
     }
+    if (s_tier_applied) {
+        /* 同一会话只定一次档, 见 s_tier_applied 处的说明 */
+        return;
+    }
+    s_tier_applied = true;
     rtc_link_debug_t dbg;
     memset(&dbg, 0, sizeof(dbg));
     rtc_link_get_debug(&dbg);
@@ -746,9 +764,9 @@ int webrtc_app_start(const char *room_id)
         return -1;
     }
     if (room_id) {
-        strncpy(sa->room, room_id, sizeof(sa->room) - 1);
+        snprintf(sa->room, sizeof(sa->room), "%s", room_id);
     } else {
-        strncpy(sa->room, "default", sizeof(sa->room) - 1);
+        snprintf(sa->room, sizeof(sa->room), "%s", "default");
     }
     /* 大栈任务: esp_webrtc_open 内部有证书生成等重计算 */
     if (xTaskCreatePinnedToCore(webrtc_app_task, "webrtc_app", 32 * 1024, sa, 5, NULL, 0) != pdPASS) {
@@ -766,6 +784,7 @@ void webrtc_app_stop(void)
     }
     media_sys_deinit();
     s_connected = false;
+    s_tier_applied = false;
 }
 
 bool webrtc_app_is_connected(void)

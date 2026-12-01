@@ -550,7 +550,7 @@ static void turn_peer_prepare(rtc_session_t *s, const char *peer_ip, uint16_t pe
     if (rtc_turn_create_permission_request(&s->turn, peer_ip, b, sizeof(b), &n) == 0 && n > 0) {
         turn_send_ctl(s, b, n);
         s->turn_perm_ms = now_ms();
-        ESP_LOGI(TAG, "TURN CreatePermission -> %s", peer_ip);
+        ESP_LOGD(TAG, "TURN CreatePermission -> %s", peer_ip);
     }
     /* ChannelBind: 理论上绑定后媒体包走 ChannelData (4 字节头) 而非 Send Indication
      * (36 字节头), 每包省 32 字节 ≈ 2.6% 带宽。
@@ -2077,7 +2077,7 @@ static void handle_datagram(rtc_session_t *s, const uint8_t *buf, int len,
         s->last_from = *from;
         s->has_last_from = true;
         if (!rtc_dtls_connected(s->dtls)) {
-            ESP_LOGI(TAG, "DTLS rx %d B", len);
+            ESP_LOGD(TAG, "DTLS rx %d B", len);
         }
         rtc_dtls_feed(s->dtls, buf, len);
         /* 握手期间收到的每一段都立刻把响应发出去, 不要等下一个 10ms tick ——
@@ -2110,7 +2110,7 @@ static int drain_dtls_out(rtc_session_t *s)
     while (rtc_dtls_poll_out(s->dtls, out, sizeof(out), &n) == 1) {
         send_to_peer(s, out, n);
         if (hs) {
-            ESP_LOGI(TAG, "DTLS tx %d B", n);
+            ESP_LOGD(TAG, "DTLS tx %d B", n);
         }
         count++;
     }

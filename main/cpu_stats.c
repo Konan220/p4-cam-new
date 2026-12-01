@@ -70,7 +70,7 @@ static void cpu_stats_snapshot(const TaskStatus_t *tasks, uint32_t n, int64_t no
 {
     s_prev_n = 0;
     for (uint32_t i = 0; i < n && s_prev_n < CPU_STATS_MAX_TASKS; i++) {
-        strncpy(s_prev[s_prev_n].name, tasks[i].pcTaskName, CPU_STATS_NAME_LEN - 1);
+        snprintf(s_prev[s_prev_n].name, CPU_STATS_NAME_LEN, "%s", tasks[i].pcTaskName);
         s_prev[s_prev_n].name[CPU_STATS_NAME_LEN - 1] = '\0';
         s_prev[s_prev_n].core = task_core(&tasks[i]);
         s_prev[s_prev_n].run  = (uint64_t)tasks[i].ulRunTimeCounter;

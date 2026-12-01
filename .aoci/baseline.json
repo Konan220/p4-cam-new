@@ -1,7 +1,7 @@
 {
   "version": 1,
   "created_at": "2026-11-27T07:51:06Z",
-  "updated_at": "2026-12-01T12:01:51Z",
+  "updated_at": "2026-12-01T13:48:42Z",
   "files": {
     ".clangd": {
       "role": "index",
@@ -88,9 +88,9 @@
     },
     "aoci.code.txt": {
       "role": "index",
-      "sha256": "9b0e35cc9e104283898d389d59107745d2f886dd3df95a368295cf9dfcc23ea3",
-      "size": 202384,
-      "normalized_sha256": "9b0e35cc9e104283898d389d59107745d2f886dd3df95a368295cf9dfcc23ea3"
+      "sha256": "c067f3511543106072824ae9652f55cbcdcf274068c8c5398b18153952f42a76",
+      "size": 202887,
+      "normalized_sha256": "c067f3511543106072824ae9652f55cbcdcf274068c8c5398b18153952f42a76"
     },
     "aoci.meta.txt": {
       "role": "index",
@@ -424,9 +424,9 @@
     },
     "components/esp_webrtc/src/esp_webrtc.c": {
       "role": "index",
-      "sha256": "73e65ab6ffd92636e40b156851f1abf8c0d5bba64db408b810a54d4e8eca7c97",
-      "size": 78932,
-      "normalized_sha256": "ec49760d6866ba2fc3eb15ab95322857fb30663585da487e0dd5221ec2eb72fa"
+      "sha256": "193c5d219b74474037325d4b3dca609bb3151e4a59a4cd26324644154abc31b7",
+      "size": 83376,
+      "normalized_sha256": "5e81a12cfbc8ca2c71c85f0bc43ce5704aba936e5e69ef55b5d294a93da987ae"
     },
     "components/esp_webrtc/src/esp_webrtc_version.c": {
       "role": "index",
@@ -436,9 +436,9 @@
     },
     "components/esp_webrtc/src/h264_direct.c": {
       "role": "index",
-      "sha256": "9189ecb7e7ef5546ee1e28caca4e691131e2eb55b9b8f4b4ee1533025911d4d5",
+      "sha256": "f2f8b80e469d659447ffb83979a63db9db4bb8965a035dafd7b916505c3e948e",
       "size": 56950,
-      "normalized_sha256": "98dd5cb285e9ae136304410c4e90ecd94e7e154aa829915fb7ec89b9c852707f"
+      "normalized_sha256": "e35adb2600c88d0ab809d13575e149843904ca39d83a09b218d40b9dc92015c5"
     },
     "components/esp_webrtc/src/udp_hook.c": {
       "role": "index",
@@ -460,9 +460,9 @@
     },
     "components/httpOta/httpOta.c": {
       "role": "index",
-      "sha256": "8de225e002d5c9d5a10bec0ff113aacdde6e35c43e4254d0c0466142617c55d8",
-      "size": 24648,
-      "normalized_sha256": "7018d342711d73b3e03e64209033ed77f7d1f20a8b4c6b63448ffecb4609928e"
+      "sha256": "f315410d0a79d4a07ce552ee906381db0e7c89ea5bf95ff8e4bce49d16411e91",
+      "size": 24663,
+      "normalized_sha256": "28f03e4af5ad6a58a5ae1c0ff60e6a4f777316dd180f33fc6f65915c36d1d5b7"
     },
     "components/httpOta/include/httpOta.h": {
       "role": "index",
@@ -586,9 +586,9 @@
     },
     "components/mqttClient/mqttClient.c": {
       "role": "index",
-      "sha256": "ebf3b9a1cc385917550eda3d237cf63f80584317989b54129fe3619bbe1a98d7",
-      "size": 22977,
-      "normalized_sha256": "bcc579e96dadd50a262126ccfba655d45cee2ae5f1172c2c1babca1e5fabfba3"
+      "sha256": "f54e6bb1818b10da844396a0a52fe9f076f912b75332fcdb9a0668fb91836f0d",
+      "size": 22983,
+      "normalized_sha256": "c23decdd2c91c6c4e179d87827df60cbbf48dd5b50a035197c454e52e7db28bd"
     },
     "components/nvskv/CMakeLists.txt": {
       "role": "index",
@@ -676,9 +676,9 @@
     },
     "components/rtc_peer/src/rtc_dtls.c": {
       "role": "index",
-      "sha256": "bc5dd303fb384f1b31975a080aba4de7a5373b823c26333592ad3b9c5cd37982",
+      "sha256": "93b56d851ff8083bbdd9270e6de3893d4a2ad3e46ec8631805c63dc43b0da497",
       "size": 26583,
-      "normalized_sha256": "70f3ea36143da16af8926d4762e56aa5f15bc9027e477f649fca93e2fce8185e"
+      "normalized_sha256": "a980302afaa17ca167ddef685aa21a98b2f1c6841e9f0ef9f37a7c8c321b8ac7"
     },
     "components/rtc_peer/src/rtc_dtls_cert.h": {
       "role": "index",
@@ -694,9 +694,9 @@
     },
     "components/rtc_peer/src/rtc_ice_checklist.c": {
       "role": "index",
-      "sha256": "e0fd4a22c58c9321a93c8b1aece257a911086762337da876830e9784fa228dda",
+      "sha256": "ba92b3cd52dbdacbb6a9f61a9dcb59d425a6349da903ed6c73b844c91c086fb9",
       "size": 17910,
-      "normalized_sha256": "a5191b7ef8bd415ac410e281944641714d407e0d3dc94d30abc02d1358ebf62d"
+      "normalized_sha256": "461876ed52b858fd3a7ab80b181f738815812adf60c3c8137ffdd4cd1aa67667"
     },
     "components/rtc_peer/src/rtc_ice_transport.c": {
       "role": "index",
@@ -742,9 +742,9 @@
     },
     "components/rtc_peer/src/rtc_session.c": {
       "role": "index",
-      "sha256": "bed5747b712d0baf6f21d275c06cd485ee00543cb2a59ffcab1d03d848d71f18",
+      "sha256": "c79d12533c71f91d75f15fe9dc4e8e1e8a5fec24f3169e3d8efbb0eba151e72a",
       "size": 118323,
-      "normalized_sha256": "c3c5efcd6fee45cfa300e2170252e86ac77624f0fe83fd4cd3fc227c16075c40"
+      "normalized_sha256": "2d8ffd956aed52e264162116db1c01be5dc245dc6ef5175416003738153b54e4"
     },
     "components/rtc_peer/src/rtc_srtp.c": {
       "role": "index",
@@ -784,9 +784,9 @@
     },
     "components/syncTime/syncTime.c": {
       "role": "index",
-      "sha256": "40ec1b519e0e9e39279942095ef94f2084912dc9aed7923163b65ff088c6e6e4",
-      "size": 8183,
-      "normalized_sha256": "ddfc7650b3b5f094403cf2aefc468d43cb96290808c12a8363460194469d34f8"
+      "sha256": "190b5a90db823ce1d2bc016abb2b5e5567a4f4c9b3165ff2b72c708825059cb7",
+      "size": 8195,
+      "normalized_sha256": "6024be9569c05ea03c9592ae1285773d82b6f7da878f0ffce97001cc2740f0de"
     },
     "components/uart1/CMakeLists.txt": {
       "role": "index",
@@ -856,9 +856,9 @@
     },
     "components/webrtc_app/src/mqtt_signal.c": {
       "role": "index",
-      "sha256": "ce372de2062400f7ba9fbf110c6db1f9fe5abe25d6722401480cb0accc1344a5",
-      "size": 17100,
-      "normalized_sha256": "8bd47150a5ed8a76630052701677cd687b041e2e754c7056a9ba44425ead4a24"
+      "sha256": "e51c888f175f9b150eaf3c45760ec3cc1ff217356711a60f8be9fc227f6a40bc",
+      "size": 17106,
+      "normalized_sha256": "a426e0ee37ea0b8f4a33095c1e91ba32a72c4780a139115bc905660de6b96e27"
     },
     "components/webrtc_app/src/night_mode.c": {
       "role": "index",
@@ -868,9 +868,9 @@
     },
     "components/webrtc_app/src/webrtc_app.c": {
       "role": "index",
-      "sha256": "3c87d111df50fb5349cb9883ab14b05df873fad7b51a9b1f18c9839d5a84b1d2",
-      "size": 38392,
-      "normalized_sha256": "9267746b856e4d4020d49e82adbb557f112ad9e934743548462320c28c1a1281"
+      "sha256": "541d5ed71e5f29dc697bc2f3c5b66b50701bab9bb3c5d180ee7d1c45024621ae",
+      "size": 39683,
+      "normalized_sha256": "029cfeba69c5ce21758faa93a7745280fa0c584828a04467bbf6203073c9409a"
     },
     "components/webrtc_utils/CMakeLists.txt": {
       "role": "index",
@@ -910,9 +910,9 @@
     },
     "components/wifi/wifi.c": {
       "role": "index",
-      "sha256": "94d13ac01c3e79b6f036e8513edeeab5dd610de9f82896861b2c978fedff5999",
-      "size": 33885,
-      "normalized_sha256": "94d13ac01c3e79b6f036e8513edeeab5dd610de9f82896861b2c978fedff5999"
+      "sha256": "cb0c851991272ecd18fbcd140ee04d82f56a909301aed659575ccf9b97515700",
+      "size": 33891,
+      "normalized_sha256": "cb0c851991272ecd18fbcd140ee04d82f56a909301aed659575ccf9b97515700"
     },
     "components/ws2812/CMakeLists.txt": {
       "role": "index",
@@ -16128,9 +16128,9 @@
     },
     "docs.md": {
       "role": "index",
-      "sha256": "3a3819a67e5ac3416bc0239dd941a8748fd5b65204c55670cf8e7df5d086366c",
-      "size": 121960,
-      "normalized_sha256": "1eb315062676ec6e333f589f6d35277cbaf9c9a55d56d2e4956fc370bb57ff4e"
+      "sha256": "68a2becb64cfca138bc3270f11da78d1cfe6066c9747a9875213b93bfe8b2c01",
+      "size": 137492,
+      "normalized_sha256": "e9af9ede45020b4842b685d4840b9252ece15f4b6bd883e352e2f361b8fbd583"
     },
     "docs/ESP32对接CH32改造方案.md": {
       "role": "index",
@@ -16266,9 +16266,9 @@
     },
     "main/cpu_stats.c": {
       "role": "index",
-      "sha256": "30493ac290171417967e1f9ad4ac2624cb6ba506ea093f4fdc27bc7fc60d1888",
-      "size": 6928,
-      "normalized_sha256": "d9b5113ff8992e4de513a0c77b9ae89f968ca48f9ab8aa1ab673bfd7f4a0449e"
+      "sha256": "e9a52e46f7728e1967904d0ea4cc48868855e0ea5d147c01a947805372fcb0e3",
+      "size": 6931,
+      "normalized_sha256": "4bcfece66d6ea41756de6b6336521efdf00cddabe20fa007a6c542b34c0dbb66"
     },
     "main/debug_api.c": {
       "role": "index",
@@ -16296,9 +16296,9 @@
     },
     "main/main.c": {
       "role": "index",
-      "sha256": "fd9c6ee8c48f1a8f20a86899f021175931d52a728337763848e8ed2d7ec9acb6",
-      "size": 3499,
-      "normalized_sha256": "469b6b26468758c19cb34d2a55157a1e0028f1c7b0637c37718779b3894beb24"
+      "sha256": "bb2eae9db52f9d2f618ea9719836a87b16133b821906fe674c14e0f8511349a9",
+      "size": 4342,
+      "normalized_sha256": "40072ad8948748374baaf09b426e0115b46ee42c1a47c080d132ecc402bef2ad"
     },
     "main/mcu_work.c": {
       "role": "index",
@@ -21421,15 +21421,15 @@
     },
     "sdkconfig": {
       "role": "index",
-      "sha256": "233fe2582e4a8cd7c5a3e817811df664305278370d2affa36123181cdb6c66c5",
-      "size": 153071,
-      "normalized_sha256": "013a77cb6eef307c81545bde55568408c6233b405f467f9ec88fd4aefd33c1b8"
+      "sha256": "c52398f9759c556bf986b82c9ec9f33b6f74136723c4d31295ef2d989bf3ea68",
+      "size": 152918,
+      "normalized_sha256": "b99509affe0ec3308e434ced5bf3fda3bf927d7448403f4f2ac186731a996f71"
     },
     "sdkconfig.defaults": {
       "role": "index",
-      "sha256": "cc8b14b7317e7408d5d1f929702c6b59cdfd3aab6c433b56c513320e84ef12d4",
-      "size": 10282,
-      "normalized_sha256": "401748959d892829025cc56975cab318c112571f8953d62c124f14b27e37c582"
+      "sha256": "73cff80ea68afa629c76f9e29ea47004c278ad9df61ad53f4a527b5540b3836d",
+      "size": 11452,
+      "normalized_sha256": "b3f17b1d8986eb685c547299f90c611586de6eb52115924bced54fe56a6770f0"
     },
     "web/capture_test.html": {
       "role": "index",

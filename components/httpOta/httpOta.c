@@ -67,7 +67,7 @@ static void update_state(ota_internal_state_t new_state, const char *msg, int pr
     ota_ctx.state = new_state;
 
     if (msg) {
-        strncpy(ota_ctx.status_msg, msg, sizeof(ota_ctx.status_msg) - 1);
+        snprintf(ota_ctx.status_msg, sizeof(ota_ctx.status_msg), "%s", msg);
     }
 
     if (progress >= 0) {
@@ -75,7 +75,7 @@ static void update_state(ota_internal_state_t new_state, const char *msg, int pr
     }
 
     if (error) {
-        strncpy(ota_ctx.error_msg, error, sizeof(ota_ctx.error_msg) - 1);
+        snprintf(ota_ctx.error_msg, sizeof(ota_ctx.error_msg), "%s", error);
     } else {
         ota_ctx.error_msg[0] = '\0';
     }
@@ -557,7 +557,7 @@ esp_err_t start_ota_update_with_url(const char *url) {
     }
 
     // 拷贝到静态缓冲区，防止 cJSON 释放后指针失效
-    strncpy(ota_ctx.ota_url, url, sizeof(ota_ctx.ota_url) - 1);
+    snprintf(ota_ctx.ota_url, sizeof(ota_ctx.ota_url), "%s", url);
     ota_ctx.ota_url[sizeof(ota_ctx.ota_url) - 1] = '\0';
     ota_ctx.use_https = is_https_url(ota_ctx.ota_url);
 
@@ -603,7 +603,7 @@ const char *get_firmware_version(void) {
 
 void set_ota_firmware_version(const char *version) {
     if (version && strlen(version) > 0) {
-        strncpy(s_firmware_version, version, sizeof(s_firmware_version) - 1);
+        snprintf(s_firmware_version, sizeof(s_firmware_version), "%s", version);
         s_firmware_version[sizeof(s_firmware_version) - 1] = '\0';
     }
 }
@@ -620,7 +620,7 @@ void set_skip_cert_verify(bool skip) {
 
 void set_ota_url(const char *url) {
     if (url && strlen(url) > 0) {
-        strncpy(ota_ctx.ota_url, url, sizeof(ota_ctx.ota_url) - 1);
+        snprintf(ota_ctx.ota_url, sizeof(ota_ctx.ota_url), "%s", url);
         ota_ctx.use_https = is_https_url(url);
         ESP_LOGI(TAG, "OTA URL 已更新: %s", url);
         ESP_LOGI(TAG, "协议类型: %s", ota_ctx.use_https ? "HTTPS" : "HTTP");

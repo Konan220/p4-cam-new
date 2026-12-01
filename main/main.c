@@ -1,5 +1,25 @@
 #include "config.h"
 #include "media_lib_adapter.h"
+#include "esp_system.h"
+
+/* 复位原因: 现场只看串口时, 一条 "reset reason: ..." 就能区分
+ * 上电/看门狗/panic/深睡唤醒, 省掉靠 rst:0x? 反查的时间。 */
+static const char *reset_reason_str(void)
+{
+    switch (esp_reset_reason()) {
+    case ESP_RST_POWERON:  return "POWERON";
+    case ESP_RST_EXT:      return "EXT_PIN";
+    case ESP_RST_SW:       return "SW(esp_restart)";
+    case ESP_RST_PANIC:    return "PANIC(exception)";
+    case ESP_RST_INT_WDT:  return "INT_WDT";
+    case ESP_RST_TASK_WDT: return "TASK_WDT";
+    case ESP_RST_WDT:      return "RTC_WDT";
+    case ESP_RST_DEEPSLEEP:return "DEEPSLEEP";
+    case ESP_RST_BROWNOUT: return "BROWNOUT";
+    case ESP_RST_SDIO:     return "SDIO";
+    default:               return "UNKNOWN";
+    }
+}
 
 // 系统初始化任务
 static void main_task(void *pvParameters) {
@@ -63,7 +83,7 @@ static void main_task(void *pvParameters) {
 extern void stun_guard_link_anchor(void);
 
 void app_main(void) {
-    ESP_LOGI("MAIN", "System starting...");
+    ESP_LOGI("MAIN", "System starting... (reset reason: %s)", reset_reason_str());
     stun_guard_link_anchor();
     xTaskCreate(main_task, "main_task", 16 * 1024, NULL, 5, NULL);
 

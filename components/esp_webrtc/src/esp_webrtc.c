@@ -189,10 +189,37 @@ extern int udp_tx_enobufs(void);
  * 码率时 VID 30s 的 gapmax 达 98~185ms; 把变更频率压到 10s 以上一档。 */
 #define ABR_CHANGE_HOLD_MS   10000
 #define ABR_MIN_BITRATE      (600 * 1024)   /* 硬下限: 1080p25 再低只是糊 */
-#define ABR_ARM_MAX          (3072 * 1024)  /* 武装值封顶, 之后靠干净窗口慢慢探上去 */
+#define ABR_ARM_MAX          (3072 * 1024)  /* 建连武装值封顶 */
+/* 地板绝对上限: 不论 ceiling 多大, ABR 都允许降到这里 (见 abr_floor)。
+ * 1.5M = 旧 2M 档的地板, 保证抬高 ceiling 不会让弱网退化能力变差。 */
+#define ABR_FLOOR_CAP        (1536 * 1024)
+
+/* ---------------- 智能动态码率 (2026-12-01) ----------------
+ * 旧的 ABR 只能「从静态档位往下掉」: REMB 只做上限、干净窗口只探回静态档位，
+ * 于是链路再好也上不去(3M 档实测 REMB 报 4.8~5.0M，编码器仍钉在 3.15M)。
+ * 现在改成闭环:
+ *   目标上限 upper = 平滑后的 REMB × 92%，夹在 [ABR_MIN_BITRATE, 路径硬上限]
+ *   → 链路好就自己往上爬，链路差就自己往下掉，静态档位只作为
+ *     「还没收到 REMB 时的兜底」和「建连起手值」。
+ * 路径硬上限保守取值: 1080p25 再高只是浪费空口；且 4M+ 在 2.4G 上有过事故。
+ * ⚠️ 3M 这个上限是实测出来的: HD_MIN_QP=32 时 esp_h264 实际只能吃到 2.8~3.2M。
+ *    实测把目标设成 4.6M 时输出反而掉到 13.8KB/帧(2.76M), 而且出现 68KB 的单帧尖峰
+ *    (4.4 倍预算) —— 码控想降 QP 被 qp_min 夹住, 预算花不出去还攒成突发。
+ *    设 3.3M 时出现过 136ms 的单帧发送 + 半个窗口丢帧(get=750 ok=368)。
+ *    3M 目标下输出 15.7~17.0KB/帧(3.1~3.4M)、最大尖峰 68KB、25.0fps 零 skip —— 采用。
+ *    要再往上, 必须先降 HD_MIN_QP(见 h264_direct.c 的实测表), 不能只抬上限。 */
+#define ABR_PATH_MAX_P2P     (3072 * 1024)  /* 3M: 打洞直连 (3.3M 实测出现过 136ms 单帧+半窗口丢帧) */
+#define ABR_PATH_MAX_RELAY   (2048 * 1024)  /* 2M: TURN relay 出口更紧 */
+#define ABR_RELAY_TIER_MAX   (1536 * 1024)  /* app 目标 <= 此值视为 relay 档(拿不到快照时兜底) */
+#define ABR_REMB_MIN         (800 * 1024)   /* 低于此的 REMB 直接忽略(物理上不可能) */
+#define ABR_REMB_HEADROOM    92             /* 只用到 REMB 的 92%, 留余量 */
+#define ABR_REMB_ALPHA       4              /* EMA: new = (old*3 + sample)/4 */
 
 static uint32_t s_ab_cur;          /* 当前码率 */
-static uint32_t s_ab_ceiling;      /* 上限 = 应用层目标码率 (0 = 需重新武装) */
+static uint32_t s_ab_ceiling;      /* 应用层静态档位 (0 = 需重新武装) */
+static uint32_t s_ab_upper;        /* 动态上限 = REMB 推导, 夹到路径硬上限 */
+static uint32_t s_remb_avg;        /* REMB EMA 平滑值 (0 = 还没收到过) */
+static bool     s_ab_relay;        /* 本会话是否走 TURN relay (决定路径硬上限) */
 static int      s_ab_clean_wins;   /* 连续干净窗口计数 */
 static int64_t  s_ab_armed_ms;     /* 本次武装时刻 (暖机起点) */
 static int64_t  s_ab_last_change_ms; /* 上次码率变更时刻 (变更冷却用) */
@@ -218,6 +245,12 @@ static uint32_t abr_floor(uint32_t ceiling)
     if (ceiling >= 1024 * 1024) {
         floor = ceiling * 3 / 4;
     }
+    /* ⚠️ 但 ×3/4 会随 ceiling 一起水涨船高: 3M 档时地板变成 2.25M, 反而比旧的
+     * 2M 上限还高 —— 弱网时降不下去。所以给地板上夹 1.5M: 2M 档地板仍是原来的
+     * 1.5M(2M×3/4=1.5M, 不变), 3M 档受压也能回到同一个低端水平。 */
+    if (ceiling > ABR_FLOOR_CAP && floor > ABR_FLOOR_CAP) {
+        floor = ABR_FLOOR_CAP;
+    }
     if (floor < ABR_MIN_BITRATE) {
         floor = ABR_MIN_BITRATE;
     }
@@ -227,11 +260,18 @@ static uint32_t abr_floor(uint32_t ceiling)
     return floor;
 }
 
-/* 每 5s 调用一次 (与 VID 统计窗口同源) */
+/* 每 5s 调用一次 (与 VID 统计窗口同源)
+ *
+ * 智能动态码率 (2026-12-01): 闭环控制, 不再只会在静态档位下面打转。
+ *   ① 平滑 REMB → 动态上限 upper (夹到路径硬上限)
+ *   ② RR 丢包 / NACK 速率 / ENOBUFS → 快速降档
+ *   ③ 连续干净窗口 → ×5/4 向上探, 上限是 upper 而不是静态档位
+ *   ④ 所有变更仍然 ≥10s 一次 (esp_h264 重配要拿编码锁 ~36ms, 太频繁会造 gapmax)
+ */
 static void abr_step(webrtc_t *rtc, int64_t now_ms)
 {
-    uint32_t ceiling = rtc->pre_setting.video_bitrate;
-    if (ceiling == 0) {
+    uint32_t app = rtc->pre_setting.video_bitrate;
+    if (app == 0) {
         return;
     }
     uint32_t enobufs = (uint32_t)udp_tx_enobufs();
@@ -240,20 +280,65 @@ static void abr_step(webrtc_t *rtc, int64_t now_ms)
     uint32_t drops_d = drops - s_ab_drops;
     s_ab_enobufs = enobufs;
     s_ab_drops = drops;
+    (void)drops_d;
 
-    /* 应用层目标变了 (新连接 / 换了路径档位) -> 重新武装。
+    /* ---- 路径 + REMB 快照。get_debug 取不到锁时返回全 0, 用 remote_port 判定快照有效 ---- */
+    static rtc_link_debug_t dbg;      /* 结构较大, 不放任务栈 */
+    rtc_link_get_debug(&dbg);
+    bool snap_ok = (dbg.remote_port != 0);
+    bool relay_now = snap_ok ? (dbg.relay_path != 0) : (app <= ABR_RELAY_TIER_MAX);
+    /* ⚠️ relay 判定用的是 rtc_session_is_relay() = last_send_relay, 那是**逐包**刷新的
+     * 标志(还没有媒体包时恒为 0, 回落成 Send Indication 时也会翻)。拿它直接当路径会抖。
+     * 处理: 见过 relay 就粘住, 直到下次重新武装。 */
+    if (relay_now) {
+        s_ab_relay = true;
+    }
+    bool relay = s_ab_relay;
+    uint32_t remb = snap_ok ? dbg.remb_bps : rtc_link_remb_bps();
+    /* EMA 平滑: REMB 本身抖动很大(实测 5k~5M 乱跳), 不滑直接跟会每 5s 改一次码率 */
+    if (remb >= ABR_REMB_MIN) {
+        s_remb_avg = s_remb_avg ? ((s_remb_avg * (ABR_REMB_ALPHA - 1) + remb) / ABR_REMB_ALPHA)
+                                : remb;
+    }
+
+    /* ---- 动态上限 ---- */
+    uint32_t path_max = relay ? ABR_PATH_MAX_RELAY : ABR_PATH_MAX_P2P;
+    uint32_t upper;
+    if (s_remb_avg >= ABR_REMB_MIN) {
+        upper = (uint32_t)((uint64_t)s_remb_avg * ABR_REMB_HEADROOM / 100);
+    } else {
+        upper = app;    /* 还没收到有效 REMB: 退回静态档位 */
+    }
+    if (upper > path_max) {
+        upper = path_max;
+    }
+    if (upper < ABR_MIN_BITRATE) {
+        upper = ABR_MIN_BITRATE;
+    }
+    s_ab_upper = upper;
+    uint32_t floor = abr_floor(upper);
+
+    /* 应用层档位变了 (新连接/换路径) -> 重新武装。
      * ⚠️ 不重新武装的话 s_ab_cur 会残留上一条会话降档后的值, 新会话一受压就从
-     * 旧低值再 ×3/4 -> 出现与当前档位完全不匹配的骤降。 */
-    if (ceiling != s_ab_ceiling) {
-        s_ab_ceiling = ceiling;
-        s_ab_cur = (ceiling > ABR_ARM_MAX) ? ABR_ARM_MAX : ceiling;
+     * 旧低值再 ×3/4 -> 出现与当前档位完全不匹配的骤降。
+     * ⚠️ 但路径(relay)不能进这个条件 —— 见上面 last_send_relay 抖动的说明, 实测
+     * 一次抖动就会把已经爬到 3M 的码率打回 1.25M 重新爬。 */
+    if (app != s_ab_ceiling) {
+        s_ab_ceiling = app;
+        s_ab_relay = relay_now;
+        s_remb_avg = 0;                 /* 旧会话的 REMB 不能带进新会话 */
+        s_ab_cur = (app > ABR_ARM_MAX) ? ABR_ARM_MAX : app;
+        if (s_ab_cur > upper) {
+            s_ab_cur = upper;
+        }
         s_ab_clean_wins = 0;
         s_ab_armed_ms = now_ms;
         s_ab_last_change_ms = now_ms;
         v4l2_m2m_set_bitrate((int)s_ab_cur);
-        ESP_LOGI(TAG, "ABR armed: ceiling=%ukbps start=%ukbps floor=%ukbps",
-                 (unsigned)(ceiling / 1024), (unsigned)(s_ab_cur / 1024),
-                 (unsigned)(abr_floor(ceiling) / 1024));
+        ESP_LOGI(TAG, "ABR armed: tier=%ukbps start=%ukbps upper=%ukbps floor=%ukbps path=%s",
+                 (unsigned)(app / 1024), (unsigned)(s_ab_cur / 1024),
+                 (unsigned)(upper / 1024), (unsigned)(floor / 1024),
+                 relay_now ? "RELAY" : "P2P");
         return;
     }
     /* 暖机期不动 (建连瞬态本来就会撑队列) */
@@ -276,70 +361,65 @@ static void abr_step(webrtc_t *rtc, int64_t now_ms)
     uint32_t nack_d = (nack_now >= s_ab_nack) ? (nack_now - s_ab_nack) : 0;
     s_ab_nack = nack_now;
     uint32_t nack_per_s = nack_d / 5;                /* 5s 窗口 -> 每秒 */
-    uint32_t floor = abr_floor(s_ab_ceiling);
     bool heavy = (frac_pct >= 8) || (nack_per_s >= 25) || (enobufs_d >= ABR_PRESSURE_ENOBUFS);
     bool light = (frac_pct >= 2) || (nack_per_s >= 10);
-    (void)drops_d;
 
-    if (heavy || light) {
+    uint32_t next = s_ab_cur;
+    const char *why = NULL;
+    if (s_ab_cur > upper) {
+        /* REMB 直接下压(链路估计掉了): 不必等丢包, 立刻跟到动态上限 */
+        next = upper;
+        why = "remb cap";
         s_ab_clean_wins = 0;
-        if (s_ab_cur > floor && now_ms - s_ab_last_change_ms >= ABR_CHANGE_HOLD_MS) {
-            uint32_t next = heavy ? (s_ab_cur - s_ab_cur / 4)      /* 快降 ×3/4 */
-                                  : (s_ab_cur - s_ab_cur * 7 / 100); /* 慢降 ×0.93 */
-            if (next < floor) {
-                next = floor;
-            }
-            s_ab_cur = next;
-            s_ab_last_change_ms = now_ms;
-            v4l2_m2m_set_bitrate((int)s_ab_cur);
-            ESP_LOGW(TAG, "ABR down -> %ukbps (rr=%u%% nack=%u/s enobufs+%u rr_cnt=%u %s)",
-                     (unsigned)(s_ab_cur / 1024), (unsigned)frac_pct, (unsigned)nack_per_s,
-                     (unsigned)enobufs_d, (unsigned)rr_cnt, heavy ? "fast" : "slow");
-        }
-    } else if (s_ab_cur < s_ab_ceiling) {
-        /* 慢升 ×5/4 (试探) */
-        if (++s_ab_clean_wins >= ABR_CLEAN_WINS &&
-            now_ms - s_ab_last_change_ms >= ABR_CHANGE_HOLD_MS) {
+    } else if (heavy) {
+        next = s_ab_cur - s_ab_cur / 4;              /* 快降 ×3/4 */
+        why = "down-fast";
+        s_ab_clean_wins = 0;
+    } else if (light) {
+        next = s_ab_cur - s_ab_cur * 7 / 100;        /* 慢降 ×0.93 */
+        why = "down-slow";
+        s_ab_clean_wins = 0;
+    } else if (s_ab_cur < upper) {
+        /* 慢升 ×5/4 (试探): 上限是 dynamic upper, 干净链路会一路爬到 REMB 给的水平 */
+        if (++s_ab_clean_wins >= ABR_CLEAN_WINS) {
             s_ab_clean_wins = 0;
-            uint32_t next = s_ab_cur + s_ab_cur / 4;
-            if (next > s_ab_ceiling) {
-                next = s_ab_ceiling;
+            next = s_ab_cur + s_ab_cur / 4;
+            if (next > upper) {
+                next = upper;
             }
-            s_ab_cur = next;
-            s_ab_last_change_ms = now_ms;
-            v4l2_m2m_set_bitrate((int)s_ab_cur);
-            ESP_LOGI(TAG, "ABR probe up -> %ukbps", (unsigned)(s_ab_cur / 1024));
+            why = "probe-up";
         }
     } else {
         s_ab_clean_wins = 0;
     }
 
-    /* REMB 只做「上限」, 且下限锁在本档地板。Chrome 的 REMB 会随着我们降码率一起
-     * 往下收敛, 无下限地跟它会把 1080p 一路压到 600k 以下 (实测 avg 1.7KB/帧,
-     * 画面直接糊掉, 而链路丢包只有 0.02%)。所以它只能把我们压到 abr_floor。
-     * ⚠️ 2026-11-28: REMB 必须过滤掉荒谬值 + 变更需冷却。
-     *   实测 LAN 直连 (RR 报告 fl=0.00%、累计丢包 2 包/30s) 时 Chrome 的 REMB 仍在
-     *   5k ~ 4.6M 之间乱跳, 每 5s 一次 "remb cap" -> 编码器每 5s 重配一次码率。
-     *   esp_h264 的码率重配要拿编码锁 (单帧 34~36ms, 只剩 4ms 余量), 重配期间
-     *   喂帧任务被挡住 -> 发送间隔出现 100~180ms 的空洞 (VID 30s 的 gapmax),
-     *   之后集中补发, 后到的帧超过浏览器抖动缓冲被整帧丢弃。
-     *   做法: 低于 800kbps 的估计直接忽略 (物理上不可能是有效估计), 且每次改码率
-     *   后 10s 内不再改, 把重配频率从 5s 一次降到 10s 以上一次。 */
-    uint32_t remb = rtc_link_remb_bps();
-    if (remb > 800000) {
-        uint32_t cap = remb / 100 * 95;
-        uint32_t floor_now = abr_floor(s_ab_ceiling);
-        if (cap < floor_now) {
-            cap = floor_now;
-        }
-        if (cap < s_ab_cur - s_ab_cur / 32 && now_ms - s_ab_last_change_ms >= ABR_CHANGE_HOLD_MS) {
-            s_ab_cur = cap;
-            s_ab_last_change_ms = now_ms;
-            v4l2_m2m_set_bitrate((int)s_ab_cur);
-            ESP_LOGW(TAG, "ABR remb cap -> %ukbps (remb=%ukbps floor=%ukbps)",
-                     (unsigned)(s_ab_cur / 1024), (unsigned)(remb / 1024),
-                     (unsigned)(floor_now / 1024));
-        }
+    if (next == s_ab_cur) {
+        return;
+    }
+    /* 地板只用来「挡住继续下降」, 绝不能反过来把码率往上抬: relay 档起手是 1.25M、
+     * 而地板是 1.5M, 无条件夹地板会在没有任压力信号的情况下把码率顶上去, 还会打出
+     * 一条无原因的 "ABR ? -> 1536kbps"。 */
+    if (next < s_ab_cur && next < floor) {
+        next = floor;
+    }
+    if (next > upper) {
+        next = upper;
+    }
+    if (!why || next == s_ab_cur || now_ms - s_ab_last_change_ms < ABR_CHANGE_HOLD_MS) {
+        return;
+    }
+    s_ab_cur = next;
+    s_ab_last_change_ms = now_ms;
+    v4l2_m2m_set_bitrate((int)s_ab_cur);
+    if (why && why[0] == 'p') {
+        ESP_LOGI(TAG, "ABR %s -> %ukbps (upper=%uk remb=%uk floor=%uk)", why,
+                 (unsigned)(s_ab_cur / 1024), (unsigned)(upper / 1024),
+                 (unsigned)(s_remb_avg / 1024), (unsigned)(floor / 1024));
+    } else {
+        ESP_LOGW(TAG, "ABR %s -> %ukbps (rr=%u%% nack=%u/s enobufs+%u rr_cnt=%u upper=%uk remb=%uk)",
+                 why ? why : "?", (unsigned)(s_ab_cur / 1024), (unsigned)frac_pct,
+                 (unsigned)nack_per_s, (unsigned)enobufs_d, (unsigned)rr_cnt,
+                 (unsigned)(upper / 1024), (unsigned)(s_remb_avg / 1024));
     }
 }
 #endif /* CONFIG_ESP_WEBRTC_VIDEO_ENC_DIRECT */
@@ -652,8 +732,8 @@ void media_send_task(void *arg)
              *    (32bit, 49.7 天回绕 -> 暖机/门控对比会恒真或恒假) */
 #if CONFIG_ESP_WEBRTC_VIDEO_ENC_DIRECT
             abr_step(rtc, esp_timer_get_time() / 1000);
-            ESP_LOGD(TAG, "ABR cur=%uk ceiling=%uk wins=%d", (unsigned)(s_ab_cur / 1024),
-                     (unsigned)(s_ab_ceiling / 1024), s_ab_clean_wins);
+            ESP_LOGD(TAG, "ABR cur=%uk upper=%uk wins=%d", (unsigned)(s_ab_cur / 1024),
+                     (unsigned)(s_ab_upper / 1024), s_ab_clean_wins);
 #endif
             /* 30s 汇总: ENOBUFS 增量 + 帧数/丢帧 (供 ABR/现场定位) */
             {
@@ -698,10 +778,12 @@ void media_send_task(void *arg)
 #if CONFIG_ESP_WEBRTC_VIDEO_ENC_DIRECT
                     /* ABR 状态必须是 LOGI: release 固件 CONFIG_LOG_MAXIMUM_LEVEL=3,
                      * LOGD 会被编译期裁掉, 现场就无法判断控制环到底在不在跑。 */
-                    ESP_LOGI(TAG, "ABR 30s: cur=%uk ceiling=%uk floor=%uk wins=%d gated=%d",
-                             (unsigned)(s_ab_cur / 1024), (unsigned)(s_ab_ceiling / 1024),
-                             (unsigned)(abr_floor(s_ab_ceiling) / 1024), s_ab_clean_wins,
-                             (esp_timer_get_time() / 1000 - s_last_vid_send_ms) > 3000);
+                    ESP_LOGI(TAG, "ABR 30s: cur=%uk upper=%uk tier=%uk remb=%uk floor=%uk wins=%d gated=%d path=%s",
+                             (unsigned)(s_ab_cur / 1024), (unsigned)(s_ab_upper / 1024),
+                             (unsigned)(s_ab_ceiling / 1024), (unsigned)(s_remb_avg / 1024),
+                             (unsigned)(abr_floor(s_ab_upper) / 1024), s_ab_clean_wins,
+                             (esp_timer_get_time() / 1000 - s_last_vid_send_ms) > 3000,
+                             s_ab_relay ? "RELAY" : "P2P");
                     /* 接收侧真值 (浏览器 RR + NACK + 重传): 这是唯一不受本机日志影响的
                      * 空口质量证据 —— packetsLost 低但 NACK/重传高 = 包到了但到得太晚,
                      * 浏览器帧重组超时丢帧 (表现为 framesReceived 低于 25fps)。 */

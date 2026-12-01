@@ -923,7 +923,7 @@ static bool feed_once(void)
                 atomic_store(&st_max_frame, (uint32_t)out_len);
             }
             if (++s_big_logs <= 40) {
-                ESP_LOGI(TAG, "big frame %u B type=%d nal5=%d pts=%u",
+                ESP_LOGD(TAG, "big frame %u B type=%d nal5=%d pts=%u",
                          (unsigned)out_len, (int)out.frame_type, (int)has_idr, (unsigned)in.pts);
             }
         }
@@ -1053,7 +1053,7 @@ static bool feed_once(void)
 
     static uint32_t s_n;
     if (++s_n <= 5 || (s_n % 250) == 0) {
-        ESP_LOGI(TAG, "frame #%u: %u B, %lld us, type=%d",
+        ESP_LOGD(TAG, "frame #%u: %u B, %lld us, type=%d",
                  (unsigned)s_n, (unsigned)out_len, (long long)enc_us, (int)out.frame_type);
     }
     return true;

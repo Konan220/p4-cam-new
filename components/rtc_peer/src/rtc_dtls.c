@@ -524,7 +524,7 @@ uint16_t rtc_dtls_srtp_profile(rtc_dtls_t *d)
 
     dtls_drive(d);
     if (d->state != RTC_DTLS_STATE_CONNECTED) {
-        ESP_LOGI(TAG, "feed %dB -> out=%d st=%d", len, d->out_cnt, (int)d->state);
+        ESP_LOGD(TAG, "feed %dB -> out=%d st=%d", len, d->out_cnt, (int)d->state);
     }
     return 0;
 }
@@ -557,7 +557,7 @@ int rtc_dtls_tick(rtc_dtls_t *d)
     int before = d->out_cnt;
     dtls_drive(d);
     if (d->out_cnt != before && d->state != RTC_DTLS_STATE_CONNECTED) {
-        ESP_LOGI(TAG, "tick -> out=%d st=%d", d->out_cnt, (int)d->state);
+        ESP_LOGD(TAG, "tick -> out=%d st=%d", d->out_cnt, (int)d->state);
     }
     return 0;
 }

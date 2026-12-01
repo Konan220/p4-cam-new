@@ -1981,3 +1981,290 @@ total=16  2.4G=8  5G=8  list_done=True
 > 仍会中断这次连接尝试（那是必要的，否则驱动以 `ESP_ERR_WIFI_STATE` 拒绝扫描）；
 > 扫描结束 `send_scan_done()` 会立刻恢复自动重连（见 §29.15）。已连上的情况不会断。
 
+### 29.18 2026-12-01 中继账号生效验证 + 合并固件的 NVS 陷阱
+
+#### (1) TURN 账号开通后，中继链路实测通过
+
+账号 `DDY_7C0C5F1C1A4E / DDY_7C0C5F1C1A4E` 在 coturn（realm=`iotturn`）上开通后，
+先用 PC 直连验证拿到 relay 地址，再从页面选中继模式跑通：
+
+```
+I (108990) MQTT_SIG: join relay_only=1
+I (109183) TURN Allocate tx (auth=0 28B try=1)
+I (109207) TURN 401 (unauthorized), retry with fresh nonce (1/3)   <- 无鉴权首包的正常挑战
+I (109209) TURN Allocate tx (auth=1 140B try=1)
+I (109267) remote candidate 118.195.165.43:39818 is RELAY
+I (109289) TURN allocated: relay 118.195.165.43:39088 lifetime=600 mapped 39.184.22.3:14652
+I (109312) TURN CreatePermission -> 118.195.165.43
+I (109411) TURN permission ok
+I (109886) CX timeline: pre=26 offer=30 answer=173 connected=895 ms
+I (109931) pair OK 118.195.165.43:39818 rtt=49ms
+I (109954) [RTC] link up remote=118.195.165.43:39818 path=RELAY(TURN) link_target=1310720
+```
+
+页面侧：**首帧 1.30s、25.0fps、rtt 48ms、丢包 0、nack 0**。
+
+中继下的设备侧指标（对比 P2P）：
+
+| 指标 | P2P | 中继 (TURN) |
+|---|---|---|
+| `link_target` | 2097152 (2M) | **1310720 (1.25M)** |
+| `snd`（每帧发送耗时） | ~7.4ms | **12.7ms** |
+| `pc_send` CPU | 15% | **27%** |
+| `RX fl` / `nack` | 0.00% / +0 | **0.00% / +1** |
+
+`pc_send` 翻倍是因为中继的 `RTC_RTP_PACING_US = 2900us/包`（P2P 是 900us）：
+1280k 下 ~5 包/帧 × 2.9ms ≈ 14.5ms/帧。CPU1 仍有余量（busy1=32%）。
+
+#### (2) ★ 合并固件刷 0x0 会清掉 NVS（实测踩坑）
+
+用 `esptool merge-bin` 生成的 `P4Cam_Pet_factory_merged.bin` 覆盖 `0x0 ~ 0x253d90`，
+而分区表里 **NVS 在 `0x11000`（0x8000，32KB）**，正好落在这个区间内：
+
+```
+nvs,data,nvs,0x11000,0x8000,,      <- 被合并镜像的 0xFF 填充覆盖
+phy_init,data,phy,0x1F000,0x1000,
+otadata,data,ota,0x20000,0x2000,
+ota_0,app,ota_0,0x30000,0x500000,
+```
+
+实测把合并镜像写到 0x0 之后，设备立刻变回未配网状态：
+```
+E (9764) WIFI: Wi-Fi SSID未配置，请通过BLE配置后重试
+I (9766) BLE_COMPONENT: Advertising started      <- 只剩 BLE 广播
+```
+
+**结论/用法：**
+
+| 场景 | 该怎么做 |
+|---|---|
+| 产线 / 空白芯片首次烧录 | ✅ `esptool write-flash 0x0 P4Cam_Pet_factory_merged.bin`（会写空 NVS，正常） |
+| 已配网设备升级 | ❌ **别用合并镜像**，用 `idf.py flash` 或分段烧 4 个镜像（`0x2000/0x10000/0x20000/0x30000`），NVS 不受影响 |
+| 已经误刷了 | 重新走 BLE 配网：`{"type":"wifi_config","ssid","pwd","turn":{"user","pass","host","port"}}` 即可，同时会把 TURN 凭据一起写回 |
+
+
+---
+
+### 29.19 2026-12-01 日志瘦身 + `-O2`：实测收益（含 `strncpy` / `LOGD` 两个坑）
+
+#### 背景
+播放中 UART 实测 **1717 B/s**（115200 波特率上限 11520 B/s ≈ 15% 占用），最贵的是每包路径上的日志：
+- `RTC_SESSION: TURN CreatePermission ...` **15.8 次/秒**（在 `send_raw_to()` 里，每包都调）
+- `RTC_ICE_CL: username mismatch` **5.95 次/秒**
+
+一个 ~60 字符的 INFO 行在 115200 下占 UART 约 5ms；15.8/s ≈ **8% 单核纯阻塞**。
+
+#### 改动
+把逐包 / 逐帧的日志降为 `ESP_LOGD`（9 处）：
+
+| 文件 | 内容 |
+|---|---|
+| `rtc_session.c` | `TURN CreatePermission`、`DTLS rx`、`DTLS tx` |
+| `rtc_ice_checklist.c` | `username mismatch`、pair 探测等 4 处 |
+| `rtc_dtls.c` | `feed %dB`、`tick` |
+| `h264_direct.c` | `big frame`、`frame #%u` |
+
+#### 坑一：不能顺手把 `CONFIG_LOG_MAXIMUM_LEVEL` 提到 DEBUG
+第一次这样做之后 UART 直接打满 **11601 B/s**（上限 11520），全是 `D (xxx) ISP:`。
+`esp_video` / `esp_ipa` 里用的是 `ESP_LOG_LEVEL_LOCAL` 一类宏，**绕过运行时 `esp_log_level_set` 过滤**，
+只要编译进去就一定会打印。
+结论：**`CONFIG_LOG_MAXIMUM_LEVEL=3`（INFO）保持不变**，降级后的 `ESP_LOGD` 被整体编译掉，零 RAM / 零 flash / 零 CPU。
+
+#### 坑二：`-O2` 会打开 `-Werror=stringop-truncation`
+`-Og` 下 GCC 的 stringop pass 不跑，所以项目里 19 处 `strncpy(dst, src, sizeof(dst) - 1)` 一直没报。切 `-O2` 后立刻编译失败：
+
+```
+mqtt_signal.c:391:9: error: 'strncpy' output may be truncated copying 63 bytes ...
+webrtc_app.c:506:5: error: 'strncpy' output may be truncated copying 63 bytes ...
+```
+
+这个惯用法只有「目标已清零」才安全，`malloc` 出来的 `sig->room_id` 并不保证。
+全部 19 处统一换成 `snprintf(dst, sizeof(dst), "%s", src)`（保证结尾 NUL，零告警）：
+`mqtt_signal.c` / `webrtc_app.c` / `wifi.c` / `cpu_stats.c` / `syncTime.c` / `httpOta.c` / `mqttClient.c`。
+
+#### 实测 A/B（1080p25、中继 RELAY、同一浏览器页面）
+
+| 指标 | `-Og` + 日志降级前 | `-O2` + 日志降级后 | 变化 |
+|---|---|---|---|
+| UART 日志速率 | 1717 B/s（15%） | **36 B/s（0.3%）** | **-98%** |
+| SRTP 每包 | 600 µs | **438 µs** | **-27%** |
+| `pc_send` 单核 | 27% | **26%** | -1pp |
+| `TX 30s` 包率 | 194/s（P2P） | 117/s（中继，REM B 615~925k） | — |
+| `VID 30s` | 25.0 fps | **25.0 fps / skip=0 / fl=0.00%** | 持平 |
+| 首帧 | 1.30 s | **1.36 s** | 持平 |
+| rtt | 48 ms | **49 ms** | 持平 |
+| app.bin | 2,243,984 B | **2,208,560 B** | -35 KB |
+
+- SRTP 只快 27% 而不是预期的 2 倍：`esp_libsrtp` 是 Cisco 纯软件 AES-ICM + HMAC-SHA1（查表实现），`-O2` 帮不到算法本身。要再往下压必须换实现（P4 硬件 AES/SHA 或 `mbedtls_aes_*`）—— 属架构级改动，未做。
+- `pc_send` 没怎么降是正常的：它本来就不全是算术，里面还有 TURN 发送、mutex、pacing。
+- app.bin 反而变小，因为 `ESP_LOGD` 全部被编译掉了。
+
+#### `TX 30s` 里 `sendto=980µs` 是什么
+relay 下 `send_raw_to()` 整段都在 `s_txbuf_mtx` 里（`xSemaphoreTake(..., portMAX_DELAY)`），
+所有发送串行化在一个 `turn_txbuf` 上，所以这个 **980µs 是墙钟、含等锁**，不是 CPU 占用。
+P2P 下同一指标只有 168µs（不经过 TURN 封装分支）。
+
+#### 结论
+- 日志：**UART 占用 15% → 0.3%**，省下来的时间直接给编码 / 发送。
+- `-O2`（`CONFIG_COMPILER_OPTIMIZATION_PERF=y`）：CPU-bound 部分稳定快 20~30%，代价是源码级调试体验变差；本项目代码尺寸反而变小。**建议保留。**
+- 断言保持 `CONFIG_COMPILER_OPTIMIZATION_ASSERTIONS_ENABLE=y`，栈检查 `CONFIG_COMPILER_STACK_CHECK_MODE_NONE=y` 不动。
+
+#### 交付固件
+`build/P4Cam_Pet_factory_merged.bin` — 2,405,168 B
+`sha256 732A4733EF0DA61E1667EA97CDFB7EFE8C21EC22574E04F4A03834AF21DD883F`
+（⚠️ 仅用于产线 / 空白芯片，刷 0x0 会擦 NVS，见 §29.18）
+---
+
+### 29.20 2026-12-01 画质提升：1080p 码率档位 2M → 3M（+51% 实际码率，零回归）
+
+#### 症状
+用户反馈「视频性能感觉还差点意思」。排查发现链路完全不是瓶颈：
+`fl=0.00%`、`enobufs=0`、`nack +0~2/30s`、`rtt 8~20ms`、`sdio_write=1%`、`pc_send=14%`，
+而浏览器 REMB 报 **2.0~3.7 Mbps**。瓶颈是 `webrtc_app.c` 里写死的档位：
+`LAN/WAN = 2M`、`RELAY = 1.25M`，编码器输出正好压着预算走（10.4 KB/帧 × 25 = 2.08 Mbps）。
+ABR 的 REMB 分支只做「上限」，**永远抬不上去**。
+
+> 历史包袱：2026-10-26 曾因 2.4G 上行撑不住 **4M**（enobufs 堆积 / 丢包 / MQTT 心跳超时）
+> 把所有档位统一压到 2M。当时的问题在 4M，不在 3M。
+
+#### 改动
+- `webrtc_app.c`：`LAN_BITRATE` / `VIDEO_BITRATE` **2M → 3M**（RELAY 保持 1.25M 不动）
+- `esp_webrtc.c`：新增 `ABR_FLOOR_CAP = 1.5M`，`abr_floor()` 给地板加上夹。
+  ⚠️ 这个夹子是必须的：`floor = ceiling × 3/4` 会随 ceiling 水涨船高，
+  3M 档时地板变成 2.25M —— 比旧的 2M **上限**还高，弱网时反而降不下去。
+  上夹 1.5M 后：2M 档地板仍是 1.5M（行为不变），3M 档受压能回到同一个低端。
+
+#### 实测 A/B（1080p25、P2P、同一场景、各 2 段 30s 窗口）
+
+| 指标 | 2M 档 | **3M 档** | 变化 |
+|---|---|---|---|
+| 每帧大小 | 10,428 B | **15,729 B** | **+51%** |
+| 实际码率 | 2.08 Mbps | **3.15 Mbps** | **+51%** |
+| 浏览器 `bytesReceived` 实测 | 2.07 Mbps | **3.09 Mbps** | +49% |
+| 浏览器 REMB 估计 | 3,667k | **4,842 / 4,993k** | 自己涨了 |
+| `VID 30s` fps | 25.0 | **25.0**（750/750） | 持平 |
+| `skip` | 0 | **0** | 持平 |
+| `RR` 丢包 `fl` | 0.00% | **0.00%** | 持平 |
+| `enobufs` | 0 | **0** | 持平 |
+| `gapmax` | 85.7 ms | 82.8~92.5 ms | 持平 |
+| `sndmax` / 帧大小 | 46.4 ms / 22.8 KB | 49~52 ms / 24~25 KB | 略增 |
+| `pc_send` 单核 | 14% | **18~21%** | +5~7pp |
+| `busy1` | 20~21% | **26~29%** | +6~8pp |
+| `srtp` / 包 | 471 µs | 480 µs | 基本持平（包更大） |
+| 包率 | 203/s | **297/s** | +46% |
+| 浏览器 `framesDropped` | 0 | **0**（15s 内 0 增） | 持平 |
+| 浏览器 `pliCount` | — | **0**（15s 内 0 增） | — |
+| `video.currentTime` | — | **精确前进 15.00s/15.00s** | 无冻结 |
+
+成本只有 `pc_send` +5~7pp（14%→21%）、`busy1` 20%→29%，**仍有 71% IDLE1 余量**。
+
+#### 为什么 3M 而不是 4M
+- REMB 在 3M 流下自己涨到 4.8~5.0M，说明 3M 还把链路当「轻负载」；
+- 但 2026-10-26 的 4M 事故是真的（2.4G 上行 enobufs + MQTT 心跳超时），
+  没重新验证前不要直接回到 4M。想再往上走，按 3.5M → 4M 逐步试，
+  每档都盯 `enobufs` / `nack` / `gapmax` / MQTT 心跳。
+
+#### 顺带确认（不是回归）
+- 长时间采样（110s，12 次 10s 采样）显示会话稳定：25.0 fps、0 丢帧、2.6 Mbps、
+  rtt 8~41ms、累计 PLI 7 次、`currentTime` 连续。
+- 期间偶发一次页面 `MQTT 已断开` + `ok=0 skip=750`，重连后立刻恢复满帧 ——
+  属既有的「浏览器侧信令重连/看门狗」遗留问题（见 §29.13 附近的待办），与本档位无关。
+- `TURN permission ok` 重复出现是**每个新会话各发一次**的正常行为；
+  页面每 ~10s 重建一次会话时就会连着出现多次，是重连循环的症状、不是新 bug。
+
+#### 交付固件
+`build/P4Cam_Pet_factory_merged.bin` — 2,405,232 B
+`sha256 74437C3026B1724B96B98A0BFA42DB1FBF077852EA448F6030168A147BF6F8FD`
+---
+
+### 29.21 2026-12-01 智能动态码率（ABR 闭环重做）+ 一个 RTC_WDT 深坑
+
+#### 需求
+「能不能搞成智能动态码率」。旧 ABR 的问题不是不够智能，而是**只能往下降**：
+- `ceiling = rtc->pre_setting.video_bitrate`（应用层静态档位，3M）
+- REMB 分支只做 `if (cap < cur) cur = cap` —— 只能压，永远抬不上去
+- 干净窗口只 `probe up` 到 `ceiling`，也就是回到 3M
+
+结果：链路明明能跑 4.8~5.7M，编码器永远钉在 3M。
+
+#### 新的控制环（`esp_webrtc.c` / `abr_step`）
+
+```
+每 5s：
+  ① 采样 REMB → EMA 平滑（α=1/4；REMB 实测 5k~5.7M 乱跳，不平滑会每 5s 改一次码率）
+  ② upper = 平滑 REMB × 92%，夹到 [ABR_MIN_BITRATE, 路径硬上限]
+       硬上限 P2P = 3M，RELAY = 2M
+  ③ floor = ceiling×3/4，但上夹 1.5M（见 §29.20）
+  ④ 决策：
+       cur > upper        -> 跟到 upper（remb cap，不必等丢包）
+       rr≥8% / nack≥25/s / enobufs≥5  -> cur ×3/4（快降）
+       rr≥2% / nack≥10/s              -> cur ×0.93（慢降）
+       否则连续 3 个干净窗口        -> cur ×5/4（向 upper 探）
+  ⑤ 任何变更仍 ≥10s 一次（esp_h264 重配要拿编码锁 ~36ms）
+```
+
+静态档位退居二线：只作为「还没收到有效 REMB 时的兜底」和「建连起手值」。
+
+#### 实测（1080p25 / P2P / 单次连接连续 250s）
+
+| 时刻 | ABR 目标 | 浏览器 REMB | 每帧 | 实际码率 |
+|---|---|---|---|---|
+| 62s | 1280k（起手） | 1491k | 6,826 B | 1.37 Mbps |
+| 77s | **↑1583k** | 1720k | — | — |
+| 92s | **↑1978k** | 2285k | 7,334 B | 1.47 Mbps |
+| 107s | **↑2473k** | 2906k | — | — |
+| 122s | **↑3072k（封顶）** | 3591k | 11,381 B | 2.28 Mbps |
+| 152s | 3072k | 4734k | 14,688 B | 2.94 Mbps |
+| 242s | 3072k | 5725k | 16,688 B | **3.34 Mbps** |
+
+- 每个 30s 窗口：**25.0 fps / skip=0 / enobufs=0 / RR 丢包 0.00%**
+- 浏览器侧 20s 采样：**3.16 Mbps、25.0 fps、0 丢帧、0 PLI、0 NACK、`currentTime` 精确前进 20.01s**
+- 代价：`pc_send` 5% → 29%、`busy1` 9% → 38%（仍有 62% IDLE1 余量）
+- 250s 内 **0 次重启**
+
+#### 修掉的两个控制环 bug（都是实测抓到的）
+
+**① relay 判定抖动会毁掉已爬升的码率。**
+`rtc_session_is_relay()` 返回的是 `last_send_relay`，那是**逐包**刷新的标志：
+首个媒体包发出前恒为 0，之后翻 1，回落到 Send Indication 时又会翻回 0。
+旧代码把它当路径参与「重新武装」，实测一次抖动就让 ABR 连着重武装两次，
+把已经爬到 3M 的 `s_ab_cur` 打回 1.25M 从头再爬一遍。
+修法：路径只记录（且「见过 relay 就粘住」），**不参与武装判定**。
+
+**② 地板会把码率往上顶。**
+`if (next < floor) next = floor;` 是无条件夹的，而 relay 档起手只有 1.25M、
+地板却是 1.5M —— 于是在没有任何压力信号的情况下码率被「抬」到地板，
+日志里还会打出无原因的 `ABR ? -> 1536kbps`。
+修法：地板只在**降档方向**生效：`if (next < s_ab_cur && next < floor) next = floor;`
+
+**③（webrtc_app）档位每会话只定一次。**
+`webrtc_app_on_rtc_link_up()` 在一会话里可能被调多次（重协商/回调重入），
+而它用同一个会抖的 `relay_path` 判档 —— 同一会话里先定 3M、再被改成 RELAY 的 1.25M。
+加 `s_tier_applied` 闸门（DISCONNECTED / CONNECT_FAILED / stop 时复位）。
+首次调用时还没有媒体包，判出来永远是 P2P —— 这正是期望的起手档，
+真正的 relay 会话由 ABR 的 relay 粘连把上限压到 2M。
+
+#### 上限为什么是 3M 而不是 4.5M
+实测把 `ABR_PATH_MAX_P2P` 设成 4.6M 时：
+- 输出反而掉到 **13.8 KB/帧（2.76 Mbps）**，比 3M 目标的 15.7 KB/帧还低；
+- 出现 **68 KB 单帧尖峰**（4.4 倍预算）。
+原因是 `HD_MIN_QP=32`：码控想靠降 QP 花掉预算，被 qp_min 夹住，
+预算花不出去还攒成突发。设 3.3M 时更糟 —— 出现 **136 ms 的单帧发送**，
+某个 30s 窗口 `get=750 ok=368`（一半丢帧）。
+**要再往上，必须先降 `HD_MIN_QP`，不能只抬上限。**
+
+#### ⚠️ 深坑：`CONFIG_BOOTLOADER_WDT_DISABLE_IN_USER_CODE=y` 会把设备变成 11s 重启循环
+高码率跑约 160s 后出现过一次 `rst:0x7 (HP_SYS_HP_WDT_RESET)`。
+当时误判为「开机那个 RTC 看门狗在用户态没关」，于是把它设成 `=y` ——
+**结果设备立刻进入每 ~11 秒一次的 `reset reason: RTC_WDT` 重启循环**。
+真相：RTC(HP_SYS) 看门狗在用户态**是由 IDLE 任务喂的**，
+`bootloader_wdt_disable()` 反而切断了喂狗通路。
+已回滚，`sdkconfig.defaults` 里写了「必须保持不设置」的说明。
+真要消除那次复位，得查「谁让 IDLE 停了 9 秒」，而不是关狗。
+
+顺带在 `app_main` 加了 `reset reason: %s` 日志（`main.c`），
+下次再出复位，串口第一行就能看出是 POWERON / PANIC / INT_WDT / RTC_WDT / BROWNOUT。
+
+#### 交付固件
+`build/P4Cam_Pet_factory_merged.bin` — 2,406,112 B
+`sha256 1EF63E30A746685358CB4529552D709CCD9A3703CDD1D1A55791687816DB549E`

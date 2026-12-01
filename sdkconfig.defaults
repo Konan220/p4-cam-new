@@ -184,3 +184,21 @@ CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
 # vTaskDelay 睡大头 + 忙等补尾 (代码里 `#if CONFIG_FREERTOS_HZ >= 1000` 分支),
 # 忙等量降到约 1/3, 帧率与 pacing 精度不变。
 CONFIG_FREERTOS_HZ=1000
+
+# 热点日志（逐包/逐帧）已降级为 ESP_LOGD；MAXIMUM 保持 INFO 让它们被整体编译掉，避免
+# esp_video/esp_ipa 里 ESP_LOG_LEVEL_LOCAL 一类宏绕过运行时过滤把 UART 打满。
+# CONFIG_LOG_MAXIMUM_LEVEL_DEBUG is not set
+
+# 2026-12-01: 全局 -O2 (CONFIG_COMPILER_OPTIMIZATION_PERF)。
+# 收益(实测 1080p25/中继): SRTP 每包 600us -> 438us, app.bin 反而小 35KB。
+#   注意 -Og 下 GCC 的 stringop pass 不跑, 切 -O2 后 -Werror=stringop-truncation 会拒绝
+#   strncpy(dst, src, sizeof(dst) - 1) 这个惯用法(除非目标已清零), 统一改用
+#   snprintf(dst, sizeof(dst), "%s", src)。
+# 代价: 源码级单步/查看变量体验变差。断言保持 ASSERTIONS_ENABLE(level 2) 不动。
+CONFIG_COMPILER_OPTIMIZATION_PERF=y
+
+# ⚠️ 必须保持「不设置」: RTC(HP_SYS) 看门狗在用户态是由 IDLE 任务喂的。
+# 2026-12-01 曾设成 =y 想消掉一次高码率下的 rst:0x7, 结果反而切断了喂狗通路,
+# 设备变成每 ~11s 一次 RTC_WDT 重启循环, 已回滚。
+# 真正该查的是「谁让 IDLE 停了 9s」, 不是关狗。
+# CONFIG_BOOTLOADER_WDT_DISABLE_IN_USER_CODE is not set

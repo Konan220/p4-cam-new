@@ -37,7 +37,7 @@ static void normalize_timezone(const char *tz, char *out, size_t out_size) {
         while (*p && ((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z')))
             { has_abbr = true; p++; }
         if (has_abbr && *p == '-' && *(p+1) >= '0' && *(p+1) <= '9') {
-            strncpy(out, tz, out_size - 1);
+            snprintf(out, out_size, "%s", tz);
             out[out_size - 1] = '\0';
             return;
         }
@@ -77,7 +77,7 @@ static void normalize_timezone(const char *tz, char *out, size_t out_size) {
             else        snprintf(out, out_size, "CST%d:%02d", h, abs(m));
         }
     } else {
-        strncpy(out, tz, out_size - 1);
+        snprintf(out, out_size, "%s", tz);
         out[out_size - 1] = '\0';
     }
 }
@@ -219,14 +219,14 @@ const char *sync_time_get_timezone(const char *default_tz) {
     static char tz_buf[64];
     const char *saved = nvsGet("timezone");
     if (saved != NULL && strlen(saved) > 0) {
-        strncpy(tz_buf, saved, sizeof(tz_buf) - 1);
+        snprintf(tz_buf, sizeof(tz_buf), "%s", saved);
         tz_buf[sizeof(tz_buf) - 1] = '\0';
         ESP_LOGI(TAG, "从 NVS 读取时区: %s", tz_buf);
         return tz_buf;
     }
     // 未配置时区，使用默认值
     const char *def = (default_tz && strlen(default_tz) > 0) ? default_tz : "CST-8";
-    strncpy(tz_buf, def, sizeof(tz_buf) - 1);
+    snprintf(tz_buf, sizeof(tz_buf), "%s", def);
     tz_buf[sizeof(tz_buf) - 1] = '\0';
     ESP_LOGI(TAG, "未配置时区，使用默认: %s", tz_buf);
     return tz_buf;

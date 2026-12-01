@@ -362,7 +362,7 @@ int rtc_ice_checklist_on_stun(rtc_ice_checklist_t *cl, const uint8_t *buf, int l
         uint16_t milen = 0;
         if (rtc_stun_find_attr(buf, len, ATTR_MI, &mi, &milen) == 0) {
             if (rtc_ice_verify_integrity(buf, len, cl->remote_pwd) != 0) {
-                ESP_LOGW(TAG, "drop response: MESSAGE-INTEGRITY mismatch from %s:%u",
+                ESP_LOGD(TAG, "drop response: MESSAGE-INTEGRITY mismatch from %s:%u",
                          from_ip, from_port);
                 return -2;
             }
@@ -372,7 +372,7 @@ int rtc_ice_checklist_on_stun(rtc_ice_checklist_t *cl, const uint8_t *buf, int l
             p = find_pair_by_addr(cl, from_ip, from_port);
         }
         if (p == NULL) {
-            ESP_LOGW(TAG, "unmatched response from %s:%u", from_ip, from_port);
+            ESP_LOGD(TAG, "unmatched response from %s:%u", from_ip, from_port);
             return -3;
         }
         cl->checks_recv++;
@@ -399,11 +399,11 @@ int rtc_ice_checklist_on_stun(rtc_ice_checklist_t *cl, const uint8_t *buf, int l
         char expect[140];
         snprintf(expect, sizeof(expect), "%s:%s", cl->local_ufrag, cl->remote_ufrag);
         if (user[0] && strcmp(user, expect) != 0) {
-            ESP_LOGW(TAG, "username mismatch: got '%s' expect '%s'", user, expect);
+            ESP_LOGD(TAG, "username mismatch: got '%s' expect '%s'", user, expect);
             return -4;
         }
         if (rtc_ice_verify_integrity(buf, len, cl->local_pwd) != 0) {
-            ESP_LOGW(TAG, "drop request: bad MESSAGE-INTEGRITY from %s:%u", from_ip, from_port);
+            ESP_LOGD(TAG, "drop request: bad MESSAGE-INTEGRITY from %s:%u", from_ip, from_port);
             return -5;
         }
 

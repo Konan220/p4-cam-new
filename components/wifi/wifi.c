@@ -604,9 +604,9 @@ void init_wifi(wifi_callback_t callback) {
             },
     };
     /* 中文 SSID 是 UTF-8 多字节；确保 null 结尾，避免占满缓冲区无 \0 导致连接失败 */
-    strncpy((char *)wifi_config.sta.ssid, ssid, sizeof(wifi_config.sta.ssid) - 1);
+    snprintf((char *)wifi_config.sta.ssid, sizeof(wifi_config.sta.ssid), "%s", ssid);
     wifi_config.sta.ssid[sizeof(wifi_config.sta.ssid) - 1] = '\0';
-    strncpy((char *)wifi_config.sta.password, password, sizeof(wifi_config.sta.password) - 1);
+    snprintf((char *)wifi_config.sta.password, sizeof(wifi_config.sta.password), "%s", password);
     wifi_config.sta.password[sizeof(wifi_config.sta.password) - 1] = '\0';
     // 步骤 7: 设置Wi-Fi配置
     esp_wifi_set_mode(WIFI_MODE_STA);

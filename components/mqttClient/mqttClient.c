@@ -101,7 +101,7 @@ static bool sub_cache_check_and_add(const char *topic) {
         } else {
             s_sub_cache_n++;
         }
-        strncpy(s_sub_cache[slot], topic, MQTT_SUB_TOPIC_MAX - 1);
+        snprintf(s_sub_cache[slot], MQTT_SUB_TOPIC_MAX, "%s", topic);
         s_sub_cache[slot][MQTT_SUB_TOPIC_MAX - 1] = '\0';
     }
     portEXIT_CRITICAL(&s_sub_lock);
@@ -611,7 +611,7 @@ bool mqtt_client_publish_async(const char *topic, const char *data, int qos, boo
         ESP_LOGE(TAG, "Async publish OOM");
         return false;
     }
-    strncpy(item->topic, topic, MQTT_PUB_TOPIC_MAX - 1);
+    snprintf(item->topic, MQTT_PUB_TOPIC_MAX, "%s", topic);
     item->topic[MQTT_PUB_TOPIC_MAX - 1] = '\0';
     memcpy(item->data, data, data_len + 1);
     item->qos = qos;

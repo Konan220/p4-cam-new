@@ -388,9 +388,9 @@ static int mqtt_sig_start(esp_peer_signaling_cfg_t *cfg, esp_peer_signaling_hand
     /* 从 extra_cfg 读 room_id */
     if (cfg->extra_cfg && cfg->extra_size >= sizeof(mqtt_signal_cfg_t)) {
         mqtt_signal_cfg_t *sc = (mqtt_signal_cfg_t *)cfg->extra_cfg;
-        strncpy(sig->room_id, sc->room_id, sizeof(sig->room_id) - 1);
+        snprintf(sig->room_id, sizeof(sig->room_id), "%s", sc->room_id);
     } else {
-        strncpy(sig->room_id, "default", sizeof(sig->room_id) - 1);
+        snprintf(sig->room_id, sizeof(sig->room_id), "%s", "default");
     }
     snprintf(sig->sub_topic, sizeof(sig->sub_topic), "device/%s/cmd", sig->room_id);
     snprintf(sig->pub_topic, sizeof(sig->pub_topic), "device/%s/event", sig->room_id);
