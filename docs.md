@@ -1541,9 +1541,443 @@ prc->eqp = CLIP3((int)prc->err_sum, -5, 5);    /* 超预算时还会被强制成
 - 设备侧对应的真值是 `RX 30s` 的 `fl=`（接收端 RR 报的本窗口丢包率，`0.00%` = 这 30s 真没丢）。
   判读顺序：`fl` → `lim/nf/back`（补包能力）→ `jit`（抖动）→ `pli`（是否在靠 IDR 救场）。
 
-### 29.8 剩余抖动（已确认不可再优化）
+### 29.8 2026-12-01 修复：BLE 配过网之后再也不广播
+
+**现象**：用手机 BLE 配过一次网，之后设备再也搜不到（必须重启）。
+
+**根因（两个，都在广播门控里）**：
+
+1. `bles.c` 的 `s_adv_running` 是个**影子状态**，只在 `ble_adv_maybe_start()` 里置 true、
+   只在 `ble_adv_suppress()` 里置 false。可驱动在**主机连上时自己会停广播**，却没有任何
+   地方把影子状态打回去 —— 于是第一次「连上 → 断开」之后 `s_adv_running` 恒为 true，
+   断开回调里的 `ble_adv_maybe_start()` 一律 early-return。
+   修复：把状态交回真实事件 —— 处理 `ESP_GAP_BLE_ADV_START_COMPLETE_EVT`（按 status 同步）
+   与 `ESP_GAP_BLE_ADV_STOP_COMPLETE_EVT`（置 false 并在非门控时立刻重启）；`ESP_GATTS_CONNECT_EVT`
+   里也置 false。另加 5s 看门狗任务，只要「非门控 + 未在广播」就重试一次。
+
+2. `s_adv_suppressed` 只由 `media_send_task` 观察链路状态边缘来清除。但断开时信令路径会先走
+   `stop_stream()`，任务退出后那条 link-down 边缘**永远没人处理** → 门控永久为 true。
+   修复：`stop_stream()` 收尾时也调 `ble_adv_suppress(false)`。
+
+**实测（TURN 中继，一次完整连接/断开）**：
+```
+[RTC] link up: active + fast_start (IDR)
+BLE_COMPONENT: 视频播放中 -> 停止 BLE 广播 (ok), 已连接的 BLE 保持不断
+BLE_COMPONENT: Advertising stopped -> maybe restart (suppressed=1)   ← 门控中，正确地不重启
+[RTC] link down: encoder idle
+BLE_COMPONENT: 播放结束 -> 恢复 BLE 广播
+BLE_COMPONENT: Advertising started
+```
+
+### 29.9 2026-12-01 澄清：`H264_ENC.HW: The out buffer is too small` 是误报
+
+开机 40~60s 会偶发几条：
+```
+E H264_ENC.HW: The out buffer is too small.
+W H264D: enc process err=-3 (in=3110400 out_cap=262144)
+```
+**不要按"缓冲区不够"去调 `SEND_BUF_SIZE`/`ENC_OUT_SIZE`。** 看 `esp_h264_enc_single_hw.c:147`：
+```
+if (esp_h264_mutex_lock(hw_hd->frame_done, H264_TIME_OUT) != pdTRUE) {   /* 1000ms 超时 */
+    ...
+    if ((bs_intraw && 0x3) == 1) {   /* 运算符优先级写错: 实际是 (bs_intraw && 3) == 1 */
+        ESP_H264_LOGE(TAG, "The out buffer is too small. \n");
+        return ESP_H264_ERR_MEM;     /* -3 */
+    }
+```
+真实原因是**硬件编码器 1 秒内没编完**（`frame_done` 信号量超时），只是被那句错写的判断
+报成了"缓冲区不足"。实测只在开机 40~60s 出现 3 次，之后 25fps / `enc_ms=36` / `encmax=36.3ms`
+完全正常（疑为开机阶段 BLE/WiFi 的 NVS 写入冻结 cache、PSRAM 读取被拖住）。
+
+顺带把它引发的**自锁**也修了：原实现每次编码失败都 `request_idr("enc error")`，而 IDR 正是
+体积最大的帧、最容易再超时 → 「超时 → 强制 IDR → 更大的帧 → 再超时」。现在连续失败超过 3 次
+就不再强制 IDR，只丢帧等自然恢复。
+
+### 29.10 剩余的暗光放大问题
+
+暗光/夜视场景下 `big40`（>40KB 的帧数）可达 20~37/30s、`maxKB` 到 91KB —— 即使 `qp_min=32`
+也会撞到。这是**场景噪声**导致的（灰阶 + 红外下高频噪声极难压），不是码控 bug；
+`enc_ms` 仍是 36ms、`pgap/dqgap` 仍 ≈49ms，编码侧无异常。真要压只能把 `qp_min` 再抬高
+（§29.3 的取值表：36 会把整场码率压到 0.8M、画面变糊），不划算。
+
+### 29.11 剩余抖动（已确认不可再优化）
 
 稳态 `gapmax=56~66ms`，其中 `pgap=dqgap≈49ms` 是 **CSI 帧到达抖动**（标称 40ms，最大 49ms，
 传感器/驱动侧），剩余部分是一次 40KB IDR 的 31ms 发送时间。要再降只能砍 IDR 体积
 （会动到画质）或改传感器时序（不在本项目可控范围）。`cum` 稳态增长 ≈0.4%/30s，
 `fl` 长期 `0.00%`，`miss` 稳态 0。
+
+### 29.12 2026-12-01 `transport_base: tcp_read error errno=113` + 设备永久离线
+
+**现象**：MQTT 报
+```
+E transport_base: tcp_read error, errno=Software caused connection abort
+E mqtt_client: esp_mqtt_handle_transport_read_error: transport_read() error: errno=113
+E MQTT_CLIENT: MQTT_EVENT_ERROR
+```
+之后页面一直「设备无响应」，只能重启。
+
+**根因**：`main/msg_handler.c` 收到 BLE `who` 就调 `wifi_stop_auto_reconnect()`，而那个函数
+在 `associated || s_sta_connecting` 时**直接 `esp_wifi_disconnect()`**。
+`who` 只是 App 连上 BLE 查设备信息，一查就把 WiFi 断开：
+
+1. 已建立的 TCP 全部被 abort → 就是上面那条 `errno=113 (ECONNABORTED)`；
+2. `s_stop_reconnect` 只由 `init_wifi()`（重新配网）复位 → **设备彻底离线，不会自己回来**。
+
+**修复**（`components/wifi/wifi.c`）：
+
+- `wifi_stop_auto_reconnect()` 只在「**正在连、还没连上**」时打断（`s_sta_connecting && !associated`）；
+  已连上就保持不动（日志：`配网模式：保持当前 WiFi 连接(不影响 MQTT)，扫描时再断开`）。
+  真正需要断开的时机在 `wifi_scan_aps()`，它自己会调 `wifi_abort_sta_connection()`。
+- 新增 `wifi_prov_watchdog` 任务：进入配网模式（`who` 或扫描）后若 **120s** 仍未完成，
+  自动清 `s_stop_reconnect` 并 `esp_wifi_connect()`，保证设备一定回到在线状态。
+
+### 29.13 2026-12-01 CPU 占用：把 FreeRTOS tick 从 100Hz 提到 1000Hz
+
+`rtc_pace_wait()` 每包要等 0.9ms(P2P)/2.9ms(中继)，而 `CONFIG_FREERTOS_HZ=100` 时
+`vTaskDelay` 最小 10ms，副毫秒等待只能 `esp_rom_delay_us` **全程忙等**。
+中继下发一个 70KB 大帧 = 53 个包 × 2.9ms = **154ms 纯忙等**，25fps 下几乎吃满一个核
+（实测 `pc_send` 的 `snd` 达到 11.5~12.2ms/帧）。
+
+`rtc_session.c` 里本来就写了 `#if CONFIG_FREERTOS_HZ >= 1000` 的分支（睡大头 + 忙等补尾），
+只是项目一直是 HZ=100 走不到。改成 1000 后：
+
+| 指标 | HZ=100 | HZ=1000 |
+|---|---|---|
+| `snd`（每帧发送耗时，含 pacing） | 11.5~12.2ms | **7.4~7.6ms** |
+| `pc_send` CPU | 4~6%(c1)（**开机平均值，不可信，见 §29.14**） | **15%(c1)**（30s 窗口真值） |
+| `IDLE1` | 88~92%（**同上，开机平均**） | **75~76%**（30s 窗口真值） |
+
+帧率、`gapmax`、`enc_ms` 均无变化（`enc_ms` 仍 36ms、25fps 满帧）。
+所有 `xxx / portTICK_PERIOD_MS` 与 `pdMS_TO_TICKS()` 的用法都随宏自动缩放，无需改代码；
+唯一需要注意 `pdMS_TO_TICKS(<10)==0` 的地方（`v4l2_m2m_wait_frame`）本来就有 `t==0 -> t=1` 兜底。
+
+> ⚠️ 上表 HZ=100 那一列的 CPU 数字是**用旧的累计式 `CPU_STATS` 测的**，等于开机平均，
+> 长时间播放会把峰值拉平，偏低 5~10 倍。**真实值看 §29.14 的 30s 窗口数据。**
+
+> 注意：`sdkconfig` 是自动生成的，**不要用带 BOM 的写入方式改它**。用 PowerShell
+> `Set-Content -Encoding UTF8` 会在首行插入 `\ufeff`，Kconfig 解析器会报
+> `warning: ignoring malformed line '\ufeff#'` 并丢掉首行；要用
+> `[IO.File]::WriteAllText($p, $text, (New-Object Text.UTF8Encoding($false)))`。
+
+### 29.14 2026-12-01 CPU 到底占多少：`CPU_STATS` 改成窗口增量 + TURN 401 风暴
+
+#### (1) 旧 `CPU_STATS` 的百分比是"开机平均"，不是"现在"
+
+`main/cpu_stats.c` 原来算的是 `task.ulRunTimeCounter * 100 / esp_timer_get_time()`，
+分母是**开机时长**。设备跑了 40 分钟后，30 秒的高负载只是 1/80，全部被历史平均掉。
+
+实测同一条流、同一块板：开机 40min 时打印 `IDLE1=75%`，而把计数器重启后测同一个
+播放场景是 `busy1=24%`——**旧口径把峰值藏掉了**。
+
+改成按 30s 窗口求增量（`uxTaskGetSystemState` 快照 diff，按「任务名 + 绑定核」匹配）：
+
+```
+CPU_STATS: [30000ms] up=158s IDLE0=94%(c0) IDLE1=76%(c1) busy0=6% busy1=24%
+CPU_STATS: [30000ms] pc_send=15%(c1) isp_task=2%(c0) sdio_write=2%(c-1) h264_feed=1%(c1)
+```
+
+读法变了，注意三点：
+- `busyN = 100 - IDLEN`，**每核独立**；
+- 任务百分比也是"相对单核"，所以两核任务相加可能超过 100%；
+- 新建任务在它出现的第一个窗口内计 0（没有上一轮基线）。
+
+**结论：1080p25 / 2Mbps 局域网播放时，CPU0 忙 5~6%，CPU1 忙 24%。**
+
+#### (2) `pc_send` 15~17% 花在哪：SRTP 软件加密
+
+在 `send_rtp_raw()` 里按阶段打点（`RTC_SESSION: TX 30s: ... per-pkt us`）：
+
+```
+TX 30s: 5814 pkt (194/s) per-pkt us: srtp=600 dbg=2 retx=35 sendto=168
+```
+
+每包 805µs × 194 包/s ≈ **156ms/s ≈ 15% 单核**，和 `pc_send` 完全对得上。分解：
+
+| 阶段 | 每包 | 占 `pc_send` | 说明 |
+|---|---|---|---|
+| `srtp_protect` | **600µs** | **≈75%** | esp_libsrtp 用的是 Cisco 内部纯软件 AES-ICM + HMAC-SHA1 |
+| `sendto` | 168µs | ≈21% | lwIP → esp_hosted → SDIO |
+| `retx_store` | 35µs | ≈4% | 1.4KB memcpy 进 640 槽重传环 |
+| `tx_dbg` snprintf | 44µs → **2µs** | 已修 | 26 个 `%02X` 每包都拼，改成 500ms 采样一次 |
+
+为什么 SRTP 这么慢：`managed_components/espressif__esp_libsrtp/CMakeLists.txt` 只编译
+`crypto/cipher/aes.c`+`aes_icm.c`+`crypto/hash/sha1.c`+`hmac.c`（**Cisco 内部实现**），
+`esp-port/config.h` 里是 `#define CPU_CISC 1` / `/* #undef CPU_RISC */`。
+`CONFIG_MBEDTLS_HARDWARE_AES=y` / `MBEDTLS_HARDWARE_SHA=y` **对这条路径完全无效**，
+P4 的硬件 AES/SHA 加速器一次都没被用到。约 2.3MB/s 的加密吞吐就是这么来的。
+
+> 可选的后续优化（未做，风险/收益要单独评估）：把 `config.h` 改成 `CPU_RISC` 走 32bit
+> 字操作路径；或把 esp_libsrtp 拉成本地组件、把 `aes_icm.c`/`sha1.c` 换成 mbedTLS
+> 硬件后端。注意前者要验证 SRTP 位流正确性（加密错了画面直接黑），后者要长期维护分叉。
+> 现阶段 CPU1 还有 76% 余量，不构成瓶颈。
+
+#### (3) TURN 401 无限重试风暴（真实 bug，吃掉 5~10% 单核 + 刷屏）
+
+凭据被 TURN 服务器拒绝时服务器**永远**回 401，而旧代码在 401 分支里
+`s->turn_tries = 0; turn_alloc_begin(s);` 立刻重发，`turn_tries` 每次被清零所以
+`TURN_MAX_TRIES` 永远触发不了 —— 变成 ~40 次/秒的 Allocate 风暴：
+
+```
+I RTC_SESSION: TURN Allocate tx (auth=1 140B try=1)
+I RTC_SESSION: TURN 401 (unauthorized), retry with fresh nonce
+I RTC_SESSION: TURN Allocate tx (auth=1 140B try=1)
+I RTC_SESSION: TURN 401 (unauthorized), retry with fresh nonce
+... (每 20~40ms 一对, 永不停止)
+```
+
+修复：新增 `turn_auth_retry`（每次 Allocate 成功才清零，最多 `TURN_AUTH_MAX_RETRY=3`
+次），超限就 `turn_on=0` + `TURN_STATE_IDLE` 放弃本会话 relay，并打出
+`TURN 401 x3, 放弃本会话 relay (user=xxx) —— 检查 TURN 账号/密码`。
+另外**不要**在这条路径上 `vTaskDelay`——`handle_datagram` 跑在会话任务里，阻塞会推迟 media pacing。
+
+> 这次的板子换过（MAC `…67:92` → deviceid `DDY_7C0C5F1C1A4E`），TURN 账号在服务器侧
+> 没开通，所以每会话必然 401。局域网播放走 host 候选，不受影响。
+
+修完实测：`TURN 401` 从"持续刷屏"降到每会话 3 条，`Advertising started/stopped` 的
+抖动日志也一起消失。
+
+#### (4) 未解决的遗留（本次只定位，未修）
+
+浏览器侧每个会话大约 **5~6 秒后 `video.currentTime` 冻住**（`framesDecoded` 停在
+~198 不再增长，`decodeRate` 仍 100%），再等 5 秒 ICE consent 超时 → `pcState=disconnected`
+→ 页面 `hardResetSignaling` 重建 → 设备侧 `MQTT_SIG: join` → `state -> 0` → 新会话。
+形成 ~9s 的重连循环（串口里 `publish offer` 每 9s 一条，`tx` 计数每窗口被清零）。
+设备侧此时**仍在满速发送**（`VID 30s ok=713 / 23.7fps`，`fl=0.00%`），
+所以不是"设备停发"，更像浏览器侧收流/解码会话自己断了。这个循环会让 `gapmax`/`nack`
+统计失去意义，下一步要先把它单独查清楚。
+
+### 29.15 2026-12-01 BLE 配网扫描 `scan_wifi` 会断开当前 WiFi（已修）+ MQTT 生命周期定稿
+
+#### (1) 原来的完整流程（有问题）
+
+```
+App 点「扫描 WiFi」
+  ↓ BLE FFF1 写入 {"type":"scan_wifi"}
+analysis_ble_data()                        main/msg_handler.c:297
+  ↓
+wifi_scan_aps(cb)                          components/wifi/wifi.c
+  ├─ s_scan_running = true; s_scan_chan = 1
+  ├─ s_stop_reconnect = true          ← ① 停自动重连（只有 init_wifi / 120s 看门狗会复位）
+  ├─ s_prov_stop_ms = now             ← ② 120s 看门狗计时起点
+  ├─ wifi_abort_sta_connection()      ← ③ ★已连上也会 esp_wifi_disconnect()
+  │     └─ 所有已建立 TCP 被 abort → esp_mqtt 立刻报 tcp_read error errno=113
+  └─ 逐信道 1..13 主动扫描（每信道 SCAN_DONE → BLE 回传 wifi_item → 下一信道）
+       └─ 13 信道扫完 → send_scan_done()
+            ├─ s_scan_running = false; s_scan_chan = 0
+            └─ ★s_stop_reconnect 仍是 true  ← ④ 扫完不恢复
+  ↓
+设备「断网 + 不再重连」，要等 120 秒看门狗才 esp_wifi_connect()
+```
+
+所以：**点一次「扫描 WiFi」，设备就离线约 2 分钟**，同时刷 `errno=113`。
+
+#### (2) 两个根因与修复
+
+**根因 A：`wifi_abort_sta_connection()` 过度杀伤**
+
+```c
+/* 修前 */
+if (!associated && !s_sta_connecting) return;   /* 已关联也照样往下走 → disconnect */
+/* 修后 */
+if (!s_sta_connecting) return;                  /* 只中断「握手进行中」 */
+```
+
+`esp_wifi_scan_start()` 在**已关联**状态下是完全支持的（扫描期间短暂离开业务信道，
+驱动自己处理 dwell time）。真正会被驱动以 `ESP_ERR_WIFI_STATE` 拒绝的只有
+「4-way 握手正在进行」的过渡态 —— 函数自己的注释写的就是这个场景，但判定条件写错了。
+
+**根因 B：`send_scan_done()` 不恢复自动重连**
+
+```c
+s_prov_stop_ms   = 0;
+s_stop_reconnect = false;
+if (!s_sta_connecting && s_wifi_driver_inited && wifi_initialized) {
+    wifi_ap_record_t ap = {0};
+    if (esp_wifi_sta_get_ap_info(&ap) != ESP_OK && esp_wifi_connect() == ESP_OK) {
+        s_retry_num = 0;
+        s_sta_connecting = true;
+    }
+}
+```
+
+已关联时只清标志、不动连接；真被断开了也能在扫描结束那一刻立刻重连，而不是等 120s。
+
+#### (3) MQTT 什么时候该启动、什么时候该停止
+
+| 事件 | MQTT 动作 | 位置 |
+|---|---|---|
+| **GOT_IP**（唯一的启动点） | `deinit → init → start`（刻意重建，清掉旧会话/订阅残留），并 `webrtc_app_start()` | `event_handler.c` `my_wifi_callback` |
+| `WIFI_EVENT_DISCONNECTED`（短暂抖动） | **不动** —— 让 esp_mqtt 自己按 10s 退避重连更平滑；重连成功会重新 GOT_IP 并重建 | 同上 |
+| `WIFI_EVENT_FAILED`（重试耗尽） | `mqtt_client_deinit()` 停掉，避免对着死链路空转 | 同上 |
+| **配网改凭据** `wifi_config` | `app_services_started=false → sync_time_deinit → mqtt_client_deinit → deinit_wifi → init_wifi` | `msg_handler.c` |
+| **恢复出厂** `factory_reset` | 同上 + 清 NVS + 重启 | `event_handler.c` |
+| `who` / `scan_wifi`（只是查询） | **不停 MQTT，也不断 WiFi** | `msg_handler.c` / `wifi.c` |
+
+判据一句话：**只有「凭据要变」或「WiFi 明确连不回来」才停 MQTT；“查一下”永远不该停。**
+
+> ⚠️ 真正的坑不是“断开时没停 MQTT”，而是**不该断的时候把 WiFi 断了**：
+> `esp_wifi_disconnect()` 会 abort 全部已建立 TCP，`errno=113 (ECONNABORTED)`
+> 是它的直接后果；如果之后没人把 WiFi 拉回来（`s_stop_reconnect` 没复位），
+> 就会变成持续刷错 + 永久离线。凡是在配网流程里主动断开，**后面必须有恢复路径**。
+
+#### (4) 实测验证（PC 用 bleak 直接模拟 App）
+
+扫描最长 30s 找到设备（37 单信道 + 640~1280ms 间隔，**短于 15s 的扫描会漏**），
+连上后写 `{"type":"scan_wifi"}`，20s 内收到 9 个 AP + `wifi_list_done`：
+
+```
+I (134682) BLE: 收到 20 字节: [{"type":"scan_wifi"}]
+I (134682) BLE: 收到扫描WiFi请求
+I (134691) WIFI: 配网扫描：保持当前 WiFi 连接（已关联时扫描无需断开）   ← 新的分支
+I (134719) WIFI: WiFi 分信道扫描已启动 (1~13)
+I (135122) WIFI: WiFi 扫描信道 1 完成
+I (135593) WIFI: WiFi 扫描信道 2 完成
+...
+```
+
+- 没有 `配网模式：旧 WiFi 连接已中断`（修前必有）
+- 没有 `tcp_read error errno=113` / `MQTT_EVENT_ERROR`
+- 扫描后 `MQTT_CLIENT: MQTT_EVENT_PUBLISHED` 照常 → **MQTT 全程在线**
+- 13 个信道约 1.3s 扫完，AP 列表逐个 BLE 实时回传
+
+> 注意：`wifi.c` 是 **GBK 编码**（且历史上混入过 UTF-8 片段），整体转码会破坏原有注释，
+> 改动必须用**字节级替换**（Latin-1 做 1:1 映射，新中文注释单独按 GBK 编码），
+> 且新增中文里**不要用 emoji**（GBK 编码不了会变成 `?`）。
+
+### 29.16 2026-12-01 蓝牙搜不到：广播参数被过度校正（已修）
+
+#### 现象
+
+断开播放后，手机 App / PC 扫描仍然找不到 `DDY_V50_Pro`。
+
+#### 先确认"到底有没有在广播"
+
+串口是干净的（没有 `Advertising start failed`，也没有每 5s 的
+`广播未运行且非门控 -> 重新启动广播`），说明影子状态正常；PC 侧 30 秒长扫描
+**能**扫到 `7C:0C:5F:1C:1A:4E / DDY_V50_Pro / rssi −40`。
+
+所以不是"没广播"，而是**广播太少、短扫描会漏**。用 5 秒扫描连测 5 次：
+
+```
+try1: HIT  (rssi -39)
+try2: MISS   ← App 的短扫描就是这种感觉
+try3: MISS
+try4: HIT  (name=None)   ← 只收到 adv、没收到 scan response，连名字都没有
+try5: MISS
+```
+
+#### 根因
+
+[components/bles/bles.c](components/bles/bles.c) 的 `adv_params` 被压到了：
+
+```c
+.adv_int_min = 0x400,      /* 640ms  */
+.adv_int_max = 0x800,      /* 1280ms */
+.channel_map = ADV_CHNL_37,   /* 只广播 37 信道 */
+```
+
+这是当年为压 WiFi 空口做的，但**过度校正**了：主机可能在 37/38/39 任一信道发起扫描，
+只听 37 → 大部分扫描窗口直接落空；再加上 1.28s 的间隔，5 秒的扫描可能一包都碰不上。
+注释里那句「将来要做快速配网，可在配网窗口内临时调回短间隔」一直没做。
+
+#### 为什么现在可以改回来
+
+保护 WiFi 的职责**已经完全由「播放中整段停广播」承担**（`ble_adv_suppress`，
+`stop_stream` 收尾还会兜底复位）。播放时一个广播包都不发；不播放时 WiFi 上没有
+媒体流，只有 MQTT 心跳，这点空口完全承受得起。所以不需要靠"把广播压到几乎不可见"
+来省空口。
+
+新参数：
+
+```c
+.adv_int_min = 0x00A0,        /* 100ms */
+.adv_int_max = 0x00F0,        /* 150ms */
+.channel_map = ADV_CHNL_ALL,  /* 三信道 */
+```
+
+空口占用估算：每个广播事件 3 包 × ~0.3ms ≈ 1ms，每 100ms 一次 → 约 **1%**
+（20~40ms 那版约 5~10%，而且播放中也在发）。
+
+#### 实测
+
+| 项目 | 结果 |
+|---|---|
+| 3 秒扫描命中率 | **6/6**，随后再测 **3/3**，且名字都能解析（修前 5s 扫描 2/5） |
+| 播放画质 | `VID 30s ok=750 (25.0fps) skip=0`，`RX fl=0.00% nack=+0~1`，`gapmax 70~91ms` |
+| CPU | `busy0=4% busy1=21~22% pc_send=15%`（与改前一致） |
+| 门控仍生效 | link up → `视频播放中 -> 停止 BLE 广播 (suppressed=1)`；link down → `播放结束 -> 恢复 BLE 广播` + `Advertising started` |
+
+> 结论：**可发现性优先，WiFi 保护交给播放门控**。如果以后实测播放中确实还需要
+> 广播（例如边看边用 App 配网），再考虑"配网窗口临时快播 + 平时慢播"的方案，
+> 而不是把平时的广播压到不可见。
+
+### 29.17 2026-12-01 配网扫描只能扫到 2.4G（已修，C5 双频现在都能扫）
+
+#### 根因一：代码写死了 2.4G 信道范围
+
+```c
+#define SCAN_START_CHANNEL 1
+#define SCAN_END_CHANNEL   13   // 2.4G 常见信道 1~13
+...
+if (s_scan_chan < SCAN_END_CHANNEL) { s_scan_chan++; scan_next_channel(); }
+else                                { send_scan_done(); }
+```
+
+逐信道扫到 13 就直接结束，5G 信道（36~165）**一个都没扫过** —— 跟 C5 是不是双频
+没关系，是主机侧根本没去扫。
+
+#### 根因二：`channel = 0`（全信道）在 esp_hosted RPC 上走不通
+
+先试了最省事的做法：`channel = 0` 一次扫全部频段。实测**41ms 就回 SCAN_DONE、0 个 AP**：
+```
+I (92218) rpc_req: Scan start Req
+I (92259) RPC_WRAP: ESP Event: StaScanDone      <- 41ms
+I (92259) WIFI: WiFi 扫描信道 0 完成
+```
+原因是 IDF 6.0 的 `wifi_scan_config_t` 多了 `channel_bitmap`：
+`ghz_2_channels` / `ghz_5_channels` 的 **bit0 是「旁路位」**，0 = "按 bitmap 扫"，
+结构体零初始化 → bitmap 全 0 → **一个信道都不扫**。把两个 bit0 都置 1（= 扫该频段全部）
+在本地仍然拿不到结果，说明 `esp_hosted` 的 RPC 序列化这条路上 `channel_bitmap`
+不可靠。**这条路放弃。**
+
+#### 修复：和 2.4G 一样逐信道扫 5G
+
+```c
+/* 阶段 0: 1~13 逐信道 (2.4G) —— App 先看到 2.4G，不用等全扫完 */
+/* 阶段 1: 5G 常用信道逐信道      —— CN 13 个，跳过 100~144 雷达段 */
+static const uint8_t s_scan_ch_5g[] = {36, 40, 44, 48, 52, 56, 60, 64,
+                                       149, 153, 157, 161, 165};
+```
+走的是已经完全验证过的那条 per-channel 路径。配套改动：
+
+- `report_ap()`：阶段 1 会重复扫到阶段 0 已发过的 2.4G AP，按 **BSSID 去重**后再发
+  （`s_scan_seen[96][6]`），App 列表不会出现重复项。
+- `wifi_item` 增加 **`"ch"`** 字段（`ap->primary`）—— 让 App 能区分 2.4G / 5G。
+  这是纯新增字段，老客户端忽略即可。
+- 扫描日志改成打印真实信道（原来 5G 阶段还在打"信道 13"）。
+
+#### 实测（PC 用 bleak 模拟 App 写 `{"type":"scan_wifi"}`）
+
+```
+total=16  2.4G=8  5G=8  list_done=True
+  5G ch=36   rssi=-41  Xiaomi_5G
+  5G ch=161  rssi=-46  CMCC-4WXF_5G
+  5G ch=153  rssi=-79  HIKVISION_11111
+  5G ch=44   rssi=-85  ST-5G
+  5G ch=157  rssi=-88  TP-LINK_LJ
+  5G ch=149  rssi=-89  CMCC-u3yn-5G
+```
+
+（PC 侧 `netsh wlan show networks` 只能看到 `Xiaomi_5G` ch36 —— 设备扫到的 5G AP
+比 PC 还多，说明确实是主机侧之前没扫。）
+
+#### 耗时
+
+13 个 2.4G + 13 个 5G 逐信道，全程约 **14s**（每信道 ~430ms）。要保持 App 的实时列表
+体验就得多花这点时间；想更快可以把 `s_scan_ch_5g` 裁成只留 36/44/149/157/161。
+
+> ⚠️ 若发起扫描时设备正处于「握手进行中」（还没拿到 IP），`wifi_abort_sta_connection`
+> 仍会中断这次连接尝试（那是必要的，否则驱动以 `ESP_ERR_WIFI_STATE` 拒绝扫描）；
+> 扫描结束 `send_scan_done()` 会立刻恢复自动重连（见 §29.15）。已连上的情况不会断。
+

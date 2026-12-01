@@ -9,5 +9,5 @@
     "IDF_TARGET": "esp32p4"
   },
   "idf.flashType": "UART",
-  "idf.port": "/dev/tty.usbmodem1101"
+  "idf.port": "COM15"
 }

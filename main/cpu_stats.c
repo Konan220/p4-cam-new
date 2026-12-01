@@ -1,6 +1,6 @@
 /**
  * @file cpu_stats.c
- * @brief 每 30s 打印任务 CPU 占比 (2026-10-20 修复文档)
+ * @brief 每 30s 打印任务 CPU 占比 (窗口增量, 不是开机累计)
  *
  * 目的: 验证双核任务划分是否生效 (网络任务 CPU0 / 媒体任务 CPU1)。
  * 依赖 sdkconfig:
@@ -11,26 +11,41 @@
  *   CONFIG_FREERTOS_VTASKLIST_INCLUDE_COREID=y
  *
  * 输出示例:
- *   CPU_STATS: total=96486084us IDLE1=96%(c1) IDLE0=82%(c0)
- *   CPU_STATS: pc_task=7%(c0) pc_send=5%(c0) isp_task=1%(c1) m2m_feed=1%(c1)
+ *   CPU_STATS: [30000ms] up=2410s IDLE0=95%(c0) IDLE1=75%(c1) busy0=5% busy1=25%
+ *   CPU_STATS: [30000ms] pc_send=14%(c1) rtc_session=4%(c1) isp_task=2%(c0)
  *
  * 说明:
- * - total = 所有任务运行时间之和 (双核 -> 约等于开机时长 x2);
- * - 任务百分比 = 该任务运行时间 / total (占整机 CPU 的比例);
- * - IDLE0/IDLE1 百分比 = 该核空闲时间 / 开机时长 (单核占比)。
+ * - 百分比 = 本窗口增量 / 窗口长度, 即"最近 30s 的占用", 反映当前负载;
+ * - IDLEn/busyn 是该核自身的占比 (busy = 100 - IDLE), 两核各自独立;
+ * - 任务百分比同样相对"单核", 因此两核任务相加可能超过 100%;
+ * - 旧版本用 ulRunTimeCounter / 开机时长, 得到的是**开机平均**: 长时间播放后
+ *   会被历史拉平, 既看不出瞬时负载也看不出峰值 —— 已改为窗口增量;
+ * - 新建任务在它出现的第一个窗口内计 0 (无上一轮基线), 下一窗口起正常统计。
  */
 #include <string.h>
 #include <stdio.h>
+#include <stdbool.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_log.h"
 #include "esp_timer.h"
-#include "esp_heap_caps.h"
 
 #define TAG                  "CPU_STATS"
 #define CPU_STATS_PERIOD_MS  30000
 #define CPU_STATS_MAX_TASKS  48
 #define CPU_STATS_TOP_N      8
+#define CPU_STATS_NAME_LEN   16
+#define CPU_STATS_MIN_WIN_US 100000LL
+
+typedef struct {
+    char     name[CPU_STATS_NAME_LEN];
+    int      core;
+    uint64_t run;
+} cpu_prev_t;
+
+static cpu_prev_t s_prev[CPU_STATS_MAX_TASKS];
+static int        s_prev_n;
+static int64_t    s_prev_us;
 
 static bool task_is_idle(const TaskStatus_t *t)
 {
@@ -51,10 +66,26 @@ static int task_core(const TaskStatus_t *t)
 #endif
 }
 
+static void cpu_stats_snapshot(const TaskStatus_t *tasks, uint32_t n, int64_t now_us)
+{
+    s_prev_n = 0;
+    for (uint32_t i = 0; i < n && s_prev_n < CPU_STATS_MAX_TASKS; i++) {
+        strncpy(s_prev[s_prev_n].name, tasks[i].pcTaskName, CPU_STATS_NAME_LEN - 1);
+        s_prev[s_prev_n].name[CPU_STATS_NAME_LEN - 1] = '\0';
+        s_prev[s_prev_n].core = task_core(&tasks[i]);
+        s_prev[s_prev_n].run  = (uint64_t)tasks[i].ulRunTimeCounter;
+        s_prev_n++;
+    }
+    s_prev_us = now_us;
+}
+
 static void cpu_stats_dump(void)
 {
     static TaskStatus_t tasks[CPU_STATS_MAX_TASKS];
-    static bool used[CPU_STATS_MAX_TASKS];
+    static bool     used[CPU_STATS_MAX_TASKS];
+    static bool     prev_used[CPU_STATS_MAX_TASKS];
+    static uint64_t d_run[CPU_STATS_MAX_TASKS];
+    static char     line[384];
 
     uint32_t n = uxTaskGetSystemState(tasks, CPU_STATS_MAX_TASKS, NULL);
     if (n == 0) {
@@ -62,53 +93,72 @@ static void cpu_stats_dump(void)
         return;
     }
 
-    uint64_t total_run = 0;
-    uint64_t idle_run[portNUM_PROCESSORS];
-    memset(idle_run, 0, sizeof(idle_run));
+    int64_t  now_us = esp_timer_get_time();
+    uint64_t win_us = (s_prev_us > 0 && now_us > s_prev_us)
+                          ? (uint64_t)(now_us - s_prev_us) : 0;
+
+    /* 逐任务求增量: 按 (任务名, 绑定核) 与上一轮快照匹配 */
+    memset(prev_used, 0, sizeof(prev_used));
+    memset(d_run, 0, sizeof(d_run));
+    uint64_t d_idle[portNUM_PROCESSORS];
+    memset(d_idle, 0, sizeof(d_idle));
 
     for (uint32_t i = 0; i < n; i++) {
-        uint64_t run = (uint64_t)tasks[i].ulRunTimeCounter;
-        total_run += run;
         int core = task_core(&tasks[i]);
+        if (win_us > 0) {
+            for (int p = 0; p < s_prev_n; p++) {
+                if (prev_used[p] || s_prev[p].core != core) {
+                    continue;
+                }
+                if (strncmp(s_prev[p].name, tasks[i].pcTaskName, CPU_STATS_NAME_LEN) != 0) {
+                    continue;
+                }
+                prev_used[p] = true;
+                uint64_t cur = (uint64_t)tasks[i].ulRunTimeCounter;
+                d_run[i] = (cur >= s_prev[p].run) ? (cur - s_prev[p].run) : 0;
+                break;
+            }
+        }
         if (task_is_idle(&tasks[i]) && core >= 0 && core < portNUM_PROCESSORS) {
-            idle_run[core] += run;
+            d_idle[core] += d_run[i];
         }
     }
 
-    uint64_t elapsed_us = (uint64_t)esp_timer_get_time();
-    if (total_run == 0 || elapsed_us == 0) {
-        return;
+    /* 先取增量, 再覆盖基线 */
+    cpu_stats_snapshot(tasks, n, now_us);
+
+    if (win_us < (uint64_t)CPU_STATS_MIN_WIN_US) {
+        return; /* 首轮只建基线 */
     }
 
-    /* IDLE 百分比按"单核总时间"算 (每个核各占 elapsed_us) */
+    unsigned win_ms = (unsigned)(win_us / 1000u);
     unsigned idle_pct[portNUM_PROCESSORS];
     for (int c = 0; c < portNUM_PROCESSORS; c++) {
-        uint64_t pct = idle_run[c] * 100 / elapsed_us;
-        idle_pct[c] = (pct > 100) ? 100 : (unsigned)pct;
+        uint64_t pct = d_idle[c] * 100u / win_us;
+        idle_pct[c] = (unsigned)((pct > 100u) ? 100u : pct);
     }
 
     if (portNUM_PROCESSORS >= 2) {
-        ESP_LOGI(TAG, "total=%lluus IDLE1=%u%%(c1) IDLE0=%u%%(c0)",
-                 (unsigned long long)total_run, idle_pct[1], idle_pct[0]);
+        ESP_LOGI(TAG, "[%ums] up=%us IDLE0=%u%%(c0) IDLE1=%u%%(c1) busy0=%u%% busy1=%u%%",
+                 win_ms, (unsigned)(now_us / 1000000),
+                 idle_pct[0], idle_pct[1], 100u - idle_pct[0], 100u - idle_pct[1]);
     } else {
-        ESP_LOGI(TAG, "total=%lluus IDLE0=%u%%(c0)",
-                 (unsigned long long)total_run, idle_pct[0]);
+        ESP_LOGI(TAG, "[%ums] up=%us IDLE0=%u%%(c0) busy0=%u%%",
+                 win_ms, (unsigned)(now_us / 1000000), idle_pct[0], 100u - idle_pct[0]);
     }
 
-    /* 取运行时间最长的 N 个非 IDLE 任务 */
-    char line[320];
-    int off = snprintf(line, sizeof(line), "CPU_STATS:");
+    /* 本窗口占用最高的 N 个非 IDLE 任务 (百分比相对单核) */
+    int off = snprintf(line, sizeof(line), "[%ums]", win_ms);
     memset(used, 0, sizeof(used));
-    for (int k = 0; k < CPU_STATS_TOP_N && off < (int)sizeof(line) - 1; k++) {
-        int best = -1;
+    for (int k = 0; k < CPU_STATS_TOP_N && off > 0 && off < (int)sizeof(line) - 28; k++) {
+        int      best     = -1;
         uint64_t best_run = 0;
         for (uint32_t i = 0; i < n; i++) {
             if (used[i] || task_is_idle(&tasks[i])) {
                 continue;
             }
-            uint64_t run = (uint64_t)tasks[i].ulRunTimeCounter;
-            if (run > best_run) {
-                best_run = run;
+            if (d_run[i] > best_run) {
+                best_run = d_run[i];
                 best = (int)i;
             }
         }
@@ -116,12 +166,11 @@ static void cpu_stats_dump(void)
             break;
         }
         used[best] = true;
-        unsigned pct = (unsigned)(best_run * 100 / total_run);
-        int core = task_core(&tasks[best]);
+        unsigned pct = (unsigned)(best_run * 100u / win_us);
         off += snprintf(line + off, sizeof(line) - off, " %s=%u%%(c%d)",
-                        tasks[best].pcTaskName, pct, core);
+                        tasks[best].pcTaskName, pct, task_core(&tasks[best]));
     }
-    if (off > (int)strlen("CPU_STATS:")) {
+    if (off > (int)strlen("[30000ms]")) {
         ESP_LOGI(TAG, "%s", line);
     }
 }

@@ -197,6 +197,9 @@ static uint32_t s_dec_acc;
 static _Atomic uint32_t st_idr_sent, st_last_idr_size;   /* 实际发出的 IDR 个数与最近体积 */
 static _Atomic uint32_t st_big_frame, st_max_frame;      /* 30s 窗口内 >40KB 的帧数与最大帧 */
 static _Atomic uint32_t st_idr_real;                     /* 位流里真正含 NAL type 5 的帧数 */
+/* 编码器连续失败计数 (esp_h264 的 HW frame_done 超时)。连续超时时禁止每帧强制 IDR,
+ * 否则会自锁; 成功编码一帧就清零。 */
+static volatile uint32_t s_enc_err_streak;
 
 static int64_t  st_fps_t0;
 static uint32_t st_fps_cnt;
@@ -850,16 +853,37 @@ static bool feed_once(void)
 
     if (err != ESP_H264_ERR_OK) {
         static int64_t s_last_log;
+        static uint32_t s_err_streak;
         int64_t now = esp_timer_get_time();
+        s_err_streak++;
+        s_enc_err_streak = s_err_streak;
         if (now - s_last_log > 1000000) {
             s_last_log = now;
-            ESP_LOGW(TAG, "enc process err=%d (in=%u out_cap=%u)", (int)err,
+            /* ⚠️ esp_h264 的 -3 (ESP_H264_ERR_MEM) 报 "The out buffer is too small"
+             * 是**误报**: 它先等 frame_done 信号量 1000ms 超时 (H264_TIME_OUT),
+             * 再用一句 ((bs_intraw && 0x3) == 1) —— 运算符优先级错写成
+             * (bs_intraw && 3) == 1, 只要 bs_intraw 非 0 就进这一支 —— 打出
+             * "out buffer is too small" 并返回 ERR_MEM。真实原因是**硬件编码器
+             * 1 秒内没编完**(实测只在开机 40~60s 出现, 之后 25fps/enc 36ms 正常,
+             * 疑为开机阶段 BLE/WiFi 的 NVS 写入冻结 cache、PSRAM 读取被拖住)。
+             * 所以这里不要按"缓冲区不够"去调 SEND_BUF/ENC_OUT。 */
+            ESP_LOGW(TAG, "enc %lldus err=%d (%s) streak=%u (in=%u out_cap=%u)",
+                     (long long)enc_us, (int)err,
+                     err == ESP_H264_ERR_MEM ? "HW frame_done timeout, 非缓冲区不足"
+                     : (err == ESP_H264_ERR_TIMEOUT ? "HW timeout" : "other"),
+                     (unsigned)s_err_streak,
                      (unsigned)in.raw_data.len, (unsigned)out.raw_data.len);
         }
-        request_idr("enc error");
+        /* ⚠️ 连续超时时**不能**每帧都强制 IDR: IDR 是体积最大的帧, 恰恰最容易再超时,
+         * 会形成「超时 -> 强制 IDR -> 更大的帧 -> 再超时」的自锁。
+         * 前几次仍然重建参考链 (失败帧破坏了编码器内部参考), 之后只丢帧等自然恢复。 */
+        if (s_err_streak <= 3) {
+            request_idr("enc error");
+        }
         s_ok_streak = 0;
         return true;
     }
+    s_enc_err_streak = 0;
 
     /* 6. 编码输出由 DMA 写入, CPU 读取前同步 */
     size_t out_len = out.length;
@@ -880,27 +904,30 @@ static bool feed_once(void)
         atomic_fetch_add(&st_idr_sent, 1);
         atomic_store(&st_last_idr_size, (uint32_t)out_len);
     }
+    /* ⚠️ cache 必须在**扫 NAL 之前**同步: 编码器是 DMA 写这块输出缓冲, CPU 侧
+     * 的 cache 里还是上一次的旧内容; 先 invalidate 再读才能拿到本帧的真实字节,
+     * 否则 idrReal 会统计错 (把非 IDR 帧算成 IDR, 或反之)。 */
+    esp_cache_msync(s_ctx.enc_out, (out_len + 63) & ~(size_t)63, ESP_CACHE_MSYNC_FLAG_DIR_M2C);
     /* 大帧取证: 目标码率 2Mbps 下 P 帧平均 ~10KB, 但 30s 里会撞到 79~91KB 的帧,
      * 单帧按 pacing 就要发 59~68ms (= 1.7 个帧周期), 是发送侧 gapmax 的唯一来源。
      * 这里把大帧的类型/大小打出来, 才能判断是 IDR 太大还是 RC 让 P 帧失控。 */
-    if (out_len > 40000) {
-        static uint32_t s_big_logs;
+    {
         bool has_idr = nal_has_idr(s_ctx.enc_out, out_len);
         if (has_idr) {
             atomic_fetch_add(&st_idr_real, 1);
         }
-        atomic_fetch_add(&st_big_frame, 1);
-        if (out_len > atomic_load(&st_max_frame)) {
-            atomic_store(&st_max_frame, (uint32_t)out_len);
+        if (out_len > 40000) {
+            static uint32_t s_big_logs;
+            atomic_fetch_add(&st_big_frame, 1);
+            if (out_len > atomic_load(&st_max_frame)) {
+                atomic_store(&st_max_frame, (uint32_t)out_len);
+            }
+            if (++s_big_logs <= 40) {
+                ESP_LOGI(TAG, "big frame %u B type=%d nal5=%d pts=%u",
+                         (unsigned)out_len, (int)out.frame_type, (int)has_idr, (unsigned)in.pts);
+            }
         }
-        if (++s_big_logs <= 40) {
-            ESP_LOGI(TAG, "big frame %u B type=%d nal5=%d pts=%u",
-                     (unsigned)out_len, (int)out.frame_type, (int)has_idr, (unsigned)in.pts);
-        }
-    } else if (nal_has_idr(s_ctx.enc_out, out_len)) {
-        atomic_fetch_add(&st_idr_real, 1);
     }
-    esp_cache_msync(s_ctx.enc_out, (out_len + 63) & ~(size_t)63, ESP_CACHE_MSYNC_FLAG_DIR_M2C);
 
     /* 7. 拷进发送池后入队 (编码输出缓冲单块复用, 必须先拷走) */
     if (out_len > SEND_BUF_SIZE) {

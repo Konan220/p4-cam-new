@@ -809,6 +809,16 @@ static int stop_stream(webrtc_t *rtc)
         rtc->send_going = false;
         WAIT_FOR_BITS(PC_SEND_QUIT_BIT);
     }
+#if CONFIG_RTC_PEER_USE
+    /* ⚠️⚠️ 必须在这里也解除 BLE 广播门控: 链路状态边缘是由 media_send_task 观察的,
+     * 若"停播"发生在任务退出之后 (信令 bye / 对端断开都会先走 stop_stream),
+     * 那条 link-down 边缘永远没人处理 -> s_adv_suppressed 永久为 true ->
+     * **BLE 再也不会广播, 只能重启设备**。这里是任务的收尾点, 必须兜住。 */
+    if (s_rtc_link_up) {
+        s_rtc_link_up = false;
+    }
+    ble_adv_suppress(false);
+#endif
     /* B 方案: 视频编码器常驻 (v4l2_m2m), 断开不重启, 避免反复 stop/start 累积状态;
      * 音频 sink 停止采集 (重连 pc_start 时重新 setup + enable). */
     if (rtc->capture_path) {

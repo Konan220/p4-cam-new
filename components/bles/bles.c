@@ -19,22 +19,24 @@
 #define NUM_HANDLES 6 // 增加1个用于CCC描述符
 
 /* 广播参数
- * ⚠️ 广播间隔从 0x20~0x40 (20~40ms) 放宽到 0x100~0x200 (160~320ms):
- *    C5 的 WiFi(2.4G) 与 BLE 共用同一套射频, 20~40ms 一次、每个广播事件还要
- *    在 3 个信道各发一包, 会持续抢走空口 —— 实测空闲状态下 ping 平均 24~30ms、
- *    峰値 70ms 且呈阶梯状 (0% 丢包但 RTT 在 2ms↔70ms 抖动), 视频一会一卡。
- *    BLE 仍常开、仍可被发现/连接 (最坏发现时间 40ms -> 320ms), 但空口占用降到
- *    约 1/8。将来要做快速配网, 可在配网窗口内临时调回短间隔。 */
+ * 历史: 最初 0x20~0x40 (20~40ms) + 三信道, 每 20~40ms 抢三次空口 -> 实测空闲 ping
+ *       平均 24~30ms、峰值 70ms 阶梯抖动 (0% 丢包但 RTT 2ms↔70ms), 视频一会一卡。
+ *       于是被过度校正成 640~1280ms + 只 37 信道, 结果**可发现性被砍没了**:
+ *       实测 PC 端 5 秒短扫描 5 次有 3 次完全扫不到 (App 就是这种感觉)。
+ *
+ * 现在: 保护 WiFi 的职责已经完全交给「播放中停广播」那道门 (ble_adv_suppress),
+ *       播放时一个包都不发; 不播放时 WiFi 上没有媒体流, 只有 MQTT 心跳, 这点
+ *       广播空口完全承受得起。所以回到三信道 + 100~150ms, 保证 App 秒级发现:
+ *       每个广播事件 3 包 × ~0.3ms ≈ 1ms, 每 100ms 一次 -> 约占空口 1%
+ *       (20~40ms 那版约 5~10%, 且是播放中也在发)。 */
 static esp_ble_adv_params_t adv_params = {
-    .adv_int_min = 0x400,     /* 640ms: 只为「可被发现」，不参与任何实时业务 */
-    .adv_int_max = 0x800,     /* 1280ms */
+    .adv_int_min = 0x00A0,    /* 100ms: 保证 App 一次短扫描就能发现 */
+    .adv_int_max = 0x00F0,    /* 150ms */
     .adv_type = ADV_TYPE_IND,
     .own_addr_type = BLE_ADDR_TYPE_PUBLIC,
-    /* ⚠️ 只广播 37 信道: C5 的 BLE 与 WiFi 共用同一个 2.4G 射频, 三信道轮播会让
-     * 射频在 37/38/39 与 WiFi 业务信道之间反复切换, 在 WiFi 侧表现为周期性
-     * 20~70ms 的发送空窗 (实测 LAN 内 RTT 双峰 2↔70ms、浏览器大量 NACK 但 RR
-     * 报 fraction lost=0, 即"没丢只是迟到")。单信道广播把切换次数降到 1/3。 */
-    .channel_map = ADV_CHNL_37,
+    /* 三信道广播: 主机可能在 37/38/39 任一信道发起扫描, 只听 37 会让大部分
+     * 扫描窗口直接落空 (实测就是这么漏的)。 */
+    .channel_map = ADV_CHNL_ALL,
     .adv_filter_policy = ADV_FILTER_ALLOW_SCAN_ANY_CON_ANY,
 };
 
@@ -74,6 +76,24 @@ void ble_adv_suppress(bool suppress)
     } else {
         ESP_LOGI(TAG, "播放结束 -> 恢复 BLE 广播");
         ble_adv_maybe_start();
+    }
+}
+
+/* 广播看门狗 (5s): 事件已经把 s_adv_running 与驱动同步了, 这里是最后一道保险 ——
+ * 万一对端断开/HCI 异常导致驱动单方面停了广播却没上报 STOP_COMPLETE,
+ * s_adv_running 会停在 true, 之后任何 ble_adv_maybe_start() 都直接 return,
+ * 设备就永久不可发现 (用户实测「用手机配过网之后蓝牙再也搜不到」)。
+ * 只在「非门控 + 未在广播」时才重试, 所以正常状态下的开销就是每 5s 读两个 volatile。 */
+#define BLE_ADV_WD_PERIOD_MS 5000
+static void ble_adv_watchdog(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(BLE_ADV_WD_PERIOD_MS));
+        if (!s_adv_suppressed && !s_adv_running) {
+            ESP_LOGW(TAG, "广播未运行且非门控 -> 重新启动广播");
+            ble_adv_maybe_start();
+        }
     }
 }
 
@@ -121,10 +141,25 @@ static void gap_event_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param
     switch (event) {
         case ESP_GAP_BLE_ADV_START_COMPLETE_EVT:
             if (param->adv_start_cmpl.status != ESP_BT_STATUS_SUCCESS) {
-                ESP_LOGE(TAG, "Advertising start failed");
+                /* 启动失败: 必须把影子状态打回 false, 否则之后的 ble_adv_maybe_start()
+                 * 会因为 s_adv_running 恒为 true 而永远不再尝试 -> 设备彻底不可发现。 */
+                s_adv_running = false;
+                ESP_LOGE(TAG, "Advertising start failed: 0x%02x", param->adv_start_cmpl.status);
             } else {
+                s_adv_running = true;
                 ESP_LOGI(TAG, "Advertising started");
             }
+            break;
+        case ESP_GAP_BLE_ADV_STOP_COMPLETE_EVT:
+            /* ⚠️⚠️ 驱动在「主机连接建立」时也会自动停止广播, 同样会走到这里。
+             * 旧实现只在 ble_adv_suppress()/ble_adv_maybe_start() 里改影子状态,
+             * 于是第一次「手机连上再断开」之后 s_adv_running 永远是 true ->
+             * 断开回调里的 ble_adv_maybe_start() 直接 return -> **BLE 再也不会广播**。
+             * 现在把状态交回真实事件, 并在非门控状态下立刻重启广播。 */
+            s_adv_running = false;
+            ESP_LOGI(TAG, "Advertising stopped -> maybe restart (suppressed=%d)",
+                     (int)s_adv_suppressed);
+            ble_adv_maybe_start();
             break;
         default:
             break;
@@ -394,6 +429,9 @@ static void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_
 
         case ESP_GATTS_CONNECT_EVT:
             ble_dev.conn_id = param->connect.conn_id;
+            /* 主机连上后驱动会自动停广播, 影子状态必须同步;
+             * 否则断开时 ble_adv_maybe_start() 会误判"还在广播"而不重启。 */
+            s_adv_running = false;
             // 打印ID
             ESP_LOGI(TAG, "Device connected, conn_id: %d", ble_dev.conn_id);
             // 设置MTU大小（协商 256：ATT 有效载荷 253，覆盖绝大多数场景）
@@ -491,6 +529,16 @@ void ble_init(ble_event_callback_t callback) {
 
     // 设置事件回调
     ble_dev.event_cb = callback;
+
+    /* 广播看门狗: 只能在这里创建 (它要用 s_adv_suppressed/s_adv_running,
+     * 而这两个变量只可能被视频链路状态或 GAP 事件改写) */
+    static bool s_wd_started;
+    if (!s_wd_started) {
+        s_wd_started = true;
+        if (xTaskCreate(ble_adv_watchdog, "ble_adv_wd", 3072, NULL, 3, NULL) != pdPASS) {
+            ESP_LOGW(TAG, "create ble_adv_watchdog failed");
+        }
+    }
 
     ESP_LOGI(TAG, "BLE initialization complete");
 }

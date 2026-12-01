@@ -2,8 +2,10 @@
 #include "cJSON.h"
 #include "esp_hosted.h"
 #include "esp_hosted_host_fw_ver.h"
+#include "esp_timer.h"
 #include <inttypes.h>
 #include <stdbool.h>
+#include <string.h>
 #include <sys/types.h>
 
 // 用于跟踪重连次数
@@ -29,6 +31,11 @@ static esp_netif_t *s_sta_netif = NULL;
 static wifi_scan_result_callback_t s_scan_cb = NULL;
 // 配网模式：停止自动重连（BLE who 触发；init_wifi 复位）
 static bool s_stop_reconnect = false;
+/* 进入配网模式的时刻（ms）。配网可能因为 App 中途退出/信号差而永远完不成，
+ * 而 s_stop_reconnect 只有 init_wifi（重新配网）才会复位 —— 没有超时的话
+ * 设备会永久离线（页面「设备无响应」），只能重启。 */
+static int64_t s_prov_stop_ms = 0;
+#define WIFI_PROV_TIMEOUT_MS  (120 * 1000)   /* 2 分钟没配完就恢复自动重连 */
 // WiFi 事件 handler 实例（deinit 时注销，避免重复配网后 handler 累积）
 static esp_event_handler_instance_t s_wifi_evt_inst = NULL;
 static esp_event_handler_instance_t s_ip_evt_inst = NULL;
@@ -60,7 +67,26 @@ static void wifi_apply_country_code(void)
  *       改为逐信道扫描，每个信道 SCAN_DONE 后立即发送该信道 AP，App 实时刷新列表。 */
 #define SCAN_START_CHANNEL 1
 #define SCAN_END_CHANNEL   13   // 2.4G 常见信道 1~13
-static int s_scan_chan = 0;        // 当前扫描信道（0=未在配网扫描）
+/* �����׶�ɨ�裨2.4G ������ + ȫ�ŵ��� 5G��:
+ *   �׶� 0: 1~13 ���ŵ� ���� App ��һʱ����ܿ��� 2.4G �б�, ���õ�ȫɨ��;
+ *   �׶� 1: channel=0 ȫ�ŵ� ���� �� 5G��C5 ��˫Ƶ, �� wifi_scan_config_t.channel
+ *           һ��ֻ��ָ��һ���ŵ�, �ò���"5G ȫ��"����ѡ��, ֻ�ܿ� 0 = ȫ��ɨ��
+ * ��ʷ����: ����ֻ�� SCAN_START/END_CHANNEL(1~13), ѭ���� 13 �� send_scan_done(),
+ *   5G �ŵ�(36~165) һ����ûɨ�� -> App ����Զֻ���� 2.4G�� */
+#define SCAN_PHASE_24G     0
+#define SCAN_PHASE_5G      1
+/* 5G Ϊʲô���� channel=0 ȫ�ŵ�: esp_hosted �� RPC ·���ϡ�ȫ�ŵ�ɨ�衹
+ * ʵ�� 41ms �ͻ� SCAN_DONE��0 �� AP (channel_bitmap �� ghz_5_channels bit0
+ * �� 1 Ҳһ��), �ò����κ� 5G���ĳɺ� 2.4G һ�����ŵ�ɨ ���� �ߵ����Ѿ�
+ * ��ȫ��֤��������·�������� CN ���õ� 13 �� 5G �ŵ� (���� 100~144 �״��)�� */
+static const uint8_t s_scan_ch_5g[] = {36, 40, 44, 48, 52, 56, 60, 64,
+                                       149, 153, 157, 161, 165};
+#define SCAN_5G_NUM  ((int)(sizeof(s_scan_ch_5g) / sizeof(s_scan_ch_5g[0])))
+static int s_scan_5g_idx = 0;static int s_scan_chan = 0;        // 当前扫描信道（0=未在配网扫描）
+static int  s_scan_phase = SCAN_PHASE_24G;   /* 0=2.4G ���ŵ� 1=ȫ�ŵ��� 5G */
+#define SCAN_SEEN_MAX      96
+static uint8_t s_scan_seen[SCAN_SEEN_MAX][6];
+static int     s_scan_seen_n;
 static bool s_scan_running = false; // 配网扫描进行中
 
 // 发送单个 AP（wifi_item）
@@ -75,6 +101,7 @@ static void send_ap_item(const wifi_ap_record_t *ap) {
              ap->bssid[3], ap->bssid[4], ap->bssid[5]);
     cJSON_AddStringToObject(item, "bssid", bssid);
     cJSON_AddNumberToObject(item, "auth", ap->authmode);
+    cJSON_AddNumberToObject(item, "ch", ap->primary);
     char *json = cJSON_PrintUnformatted(item);
     if (s_scan_cb) s_scan_cb(json ? json : "");
     if (json) cJSON_free(json);
@@ -82,6 +109,20 @@ static void send_ap_item(const wifi_ap_record_t *ap) {
 }
 
 // 发送扫描结束标记 + 清理
+/* ��һ�� AP �� App���׶� 1 ��ȫ�ŵ�ɨ����ظ�ɨ���׶� 0 �ѷ����� 2.4G AP,
+ * �� BSSID ȥ��, ���� App �б�������ظ�� */
+static void report_ap(const wifi_ap_record_t *ap) {
+    for (int i = 0; i < s_scan_seen_n; i++) {
+        if (memcmp(s_scan_seen[i], ap->bssid, 6) == 0) {
+            return;
+        }
+    }
+    if (s_scan_seen_n < SCAN_SEEN_MAX) {
+        memcpy(s_scan_seen[s_scan_seen_n], ap->bssid, 6);
+        s_scan_seen_n++;
+    }
+    send_ap_item(ap);
+}
 static void send_scan_done(void) {
     cJSON *done = cJSON_CreateObject();
     cJSON_AddStringToObject(done, "type", "wifi_list_done");
@@ -94,6 +135,22 @@ static void send_scan_done(void) {
     s_scan_cb = NULL;
     s_scan_running = false;
     s_scan_chan = 0;
+    s_scan_phase = SCAN_PHASE_24G;
+    s_scan_5g_idx = 0;
+    s_scan_seen_n = 0;
+    /* ע��: ɨ���������ָ��Զ�����: ���� s_stop_reconnect ��һֱͣ�� true, ֻ��
+        init_wifi() �� 120s �� wifi_prov_watchdog �Ḵλ -> �豸�׶��������ӡ�
+        �ѹ���ʱֻ���־����������; ��û���ϲ����������� */
+    s_prov_stop_ms = 0;
+    s_stop_reconnect = false;
+    if (!s_sta_connecting && s_wifi_driver_inited && wifi_initialized) {
+        wifi_ap_record_t ap = {0};
+        if (esp_wifi_sta_get_ap_info(&ap) != ESP_OK && esp_wifi_connect() == ESP_OK) {
+            s_retry_num = 0;
+            s_sta_connecting = true;
+            ESP_LOGI(TAG, "ɨ����� -> �ָ� WiFi �Զ�����");
+        }
+    }
 }
 
 // 启动当前信道的主动扫描（不结束扫描流程，供失败重试）
@@ -101,11 +158,12 @@ static esp_err_t scan_start_current_channel(void) {
     wifi_scan_config_t scan_cfg = {
         .ssid = NULL,
         .bssid = NULL,
-        .channel = s_scan_chan,
+        .channel = (s_scan_phase == SCAN_PHASE_5G) ? s_scan_ch_5g[s_scan_5g_idx] : s_scan_chan,
         .show_hidden = true,
         .scan_type = WIFI_SCAN_TYPE_ACTIVE,
         .scan_time = { .active = { .min = 80, .max = 200 } }, // 每信道更快
     };
+
     return esp_wifi_scan_start(&scan_cfg, false);
 }
 
@@ -260,7 +318,7 @@ static void event_handler(void *arg, esp_event_base_t event_base, int32_t event_
             return;
         }
         /* 配网分信道扫描：取当前信道结果 → 逐个 BLE 发送 → 自动扫下一信道 */
-        ESP_LOGI(TAG, "WiFi 扫描信道 %d 完成", s_scan_chan);
+        ESP_LOGI(TAG, "WiFi 扫描信道 %d 完成", ((s_scan_phase == SCAN_PHASE_5G) ? s_scan_ch_5g[s_scan_5g_idx] : s_scan_chan));
         uint16_t count = 0;
         esp_wifi_scan_get_ap_num(&count);
         if (count > 100) count = 100;
@@ -269,7 +327,7 @@ static void event_handler(void *arg, esp_event_base_t event_base, int32_t event_
             wifi_ap_record_t *records = malloc(sizeof(wifi_ap_record_t) * count);
             if (records && esp_wifi_scan_get_ap_records(&count, records) == ESP_OK) {
                 for (int i = 0; i < count; i++) {
-                    send_ap_item(&records[i]); // 逐个发送（实时）
+                    report_ap(&records[i]); // 逐个发送（实时）
                 }
             }
             if (records) free(records);
@@ -277,8 +335,17 @@ static void event_handler(void *arg, esp_event_base_t event_base, int32_t event_
         esp_wifi_clear_ap_list();
 
         /* 继续下一信道；扫完发结束标记 */
-        if (s_scan_chan < SCAN_END_CHANNEL) {
-            s_scan_chan++;
+        if (s_scan_phase == SCAN_PHASE_24G) {
+            if (s_scan_chan < SCAN_END_CHANNEL) {
+                s_scan_chan++;
+                scan_next_channel();
+            } else {
+                s_scan_phase = SCAN_PHASE_5G;
+                s_scan_5g_idx = 0;
+                scan_next_channel();
+            }
+        } else if (s_scan_5g_idx + 1 < SCAN_5G_NUM) {
+            s_scan_5g_idx++;
             scan_next_channel();
         } else {
             send_scan_done();
@@ -298,8 +365,17 @@ static void wifi_abort_sta_connection(void) {
     }
     wifi_ap_record_t ap = {0};
     bool associated = (esp_wifi_sta_get_ap_info(&ap) == ESP_OK);
-    if (!associated && !s_sta_connecting) {
-        return; // 空闲状态，无需中断
+    /* ע��: ֻ�С����ֽ����С�(s_sta_connecting) �ű����ж�: ����״̬��
+        esp_wifi_scan_start() �ᱻ������ ESP_ERR_WIFI_STATE �ܾ���
+        �ѹ���(associated) ʱɨ������ȫ֧�ֵ� ���� ԭ��д !associated && !s_sta_connecting
+        ���ڡ�������Ҳ disconnect��: �����ѽ��� TCP �� abort (MQTT ���̱�
+        tcp_read error errno=113), �� s_stop_reconnect Ҫ�� 120s ���Ź��Ÿ�λ,
+        �û����ܾ��ǡ���һ��ɨ��, �豸���������ӡ��� */
+    if (!s_sta_connecting) {
+        if (associated) {
+            ESP_LOGI(TAG, "����ɨ�裺���ֵ�ǰ WiFi ���ӣ��ѹ���ʱɨ������Ͽ���");
+        }
+        return;
     }
 
     xEventGroupClearBits(s_wifi_event_group, WIFI_DISCONNECTED_BIT);
@@ -325,6 +401,9 @@ esp_err_t wifi_scan_aps(wifi_scan_result_callback_t cb) {
      * 回调，若此时 s_scan_running=false 会发起旧 WiFi 连接、打断配网扫描。 */
     s_scan_running = true;
     s_scan_chan = SCAN_START_CHANNEL;
+    s_scan_phase = SCAN_PHASE_24G;
+    s_scan_5g_idx = 0;
+    s_scan_seen_n = 0;
 
     /* 确保 WiFi 驱动已 init 且已 start（STA 模式）：
      * 新设备 init_wifi 无 ssid 时会提前 return（驱动已 init 但未 start） */
@@ -361,6 +440,7 @@ esp_err_t wifi_scan_aps(wifi_scan_result_callback_t cb) {
     /* 进入配网扫描：停自动重连 + 中断仍在进行的旧连接，
      * 否则驱动在旧连接过渡期会以 ESP_ERR_WIFI_STATE 拒绝扫描。 */
     s_stop_reconnect = true;
+    s_prov_stop_ms = esp_timer_get_time() / 1000;
     wifi_abort_sta_connection();
 
     /* 发起分信道主动扫描（从信道 1 开始；每个信道 SCAN_DONE 后立即回传并自动下一信道）。
@@ -370,7 +450,7 @@ esp_err_t wifi_scan_aps(wifi_scan_result_callback_t cb) {
         ret = scan_start_current_channel();
         if (ret != ESP_ERR_WIFI_STATE) break;
         if (attempt < 3) {
-            ESP_LOGW(TAG, "信道 %d 扫描暂不可用(ESP_ERR_WIFI_STATE)，150ms 后重试", s_scan_chan);
+            ESP_LOGW(TAG, "信道 %d 扫描暂不可用(ESP_ERR_WIFI_STATE)，150ms 后重试", ((s_scan_phase == SCAN_PHASE_5G) ? s_scan_ch_5g[s_scan_5g_idx] : s_scan_chan));
             vTaskDelay(pdMS_TO_TICKS(150));
         }
     }
@@ -385,19 +465,55 @@ esp_err_t wifi_scan_aps(wifi_scan_result_callback_t cb) {
 
 void wifi_stop_auto_reconnect(void) {
     s_stop_reconnect = true;
+    s_prov_stop_ms = esp_timer_get_time() / 1000;
     ESP_LOGI(TAG, "配网模式：停止 WiFi 自动重连");
-    /* 收到 BLE who 就要立刻打断旧连接尝试：只置标志不会中止 4-way 握手，
-     * 旧密码连接会再持续十余秒，把随后的配网扫描顶成 ESP_ERR_WIFI_STATE。 */
+    /* ⚠️⚠️ 这里只打断「还没连上的重连尝试」, **不要断开已经连上的连接**。
+     * 旧实现是 `associated || s_sta_connecting` 就 disconnect —— 而 BLE 的 `who`
+     * 只是 App 连上来查设备信息，一查就把 WiFi 断掉：
+     *   ① 已建立的 TCP 全部被 abort -> MQTT 立刻报
+     *      `tcp_read error errno=113 (ECONNABORTED)` + MQTT_EVENT_ERROR；
+     *   ② s_stop_reconnect 一直保持 true，只有 init_wifi（重新配网）才会复位 ->
+     *      **设备彻底离线，页面「设备无响应」，只能重启**。
+     * 真正需要断开的时机在 wifi_scan_aps()（它自己会调 wifi_abort_sta_connection），
+     * 那里断才是有意义的；配网超时后 wifi_prov_watchdog 也会恢复自动重连。 */
     if (s_wifi_driver_inited && wifi_initialized) {
         wifi_ap_record_t ap = {0};
-        bool busy = (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) || s_sta_connecting;
-        if (busy) {
+        bool associated = (esp_wifi_sta_get_ap_info(&ap) == ESP_OK);
+        if (s_sta_connecting && !associated) {
             esp_err_t err = esp_wifi_disconnect();
             if (err == ESP_OK) {
-                ESP_LOGI(TAG, "配网模式：已中断进行中的 WiFi 连接");
+                ESP_LOGI(TAG, "配网模式：已中断进行中的 WiFi 连接尝试");
             } else if (err != ESP_ERR_WIFI_NOT_CONNECT) {
                 ESP_LOGW(TAG, "配网模式：中断 WiFi 连接失败: %s", esp_err_to_name(err));
             }
+        } else if (associated) {
+            ESP_LOGI(TAG, "配网模式：保持当前 WiFi 连接(不影响 MQTT)，扫描时再断开");
+        }
+    }
+}
+
+/* 配网超时看门狗：见 s_prov_stop_ms 的说明。
+ * 只做一件事：配网模式超过 WIFI_PROV_TIMEOUT_MS 仍未完成，就恢复自动重连，
+ * 让设备自己回到在线状态（否则 App 中途退出后设备永久离线）。 */
+static void wifi_prov_watchdog(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(5000));
+        if (!s_stop_reconnect || s_prov_stop_ms == 0) {
+            continue;
+        }
+        if ((esp_timer_get_time() / 1000 - s_prov_stop_ms) < WIFI_PROV_TIMEOUT_MS) {
+            continue;
+        }
+        ESP_LOGW(TAG, "配网模式超时 %d s 未完成 -> 恢复 WiFi 自动重连",
+                 (int)(WIFI_PROV_TIMEOUT_MS / 1000));
+        s_prov_stop_ms = 0;
+        s_stop_reconnect = false;
+        s_retry_num = 0;
+        if (s_wifi_driver_inited && wifi_initialized && !s_scan_running) {
+            esp_wifi_connect();
+            s_sta_connecting = true;
         }
     }
 }
@@ -408,6 +524,17 @@ void init_wifi(wifi_callback_t callback) {
     s_wifi_callback = callback;
     // 重新配网：允许自动重连新 WiFi
     s_stop_reconnect = false;
+    s_prov_stop_ms = 0;
+    /* 配网超时看门狗：s_stop_reconnect 只有 init_wifi 会复位，如果 App 进了配网
+     * 流程却中途退出/没提交新凭据，设备就永久离线（页面「设备无响应」）。
+     * 这里兜底：超过 WIFI_PROV_TIMEOUT_MS 没配完就恢复自动重连。 */
+    static bool s_prov_wd_started;
+    if (!s_prov_wd_started) {
+        s_prov_wd_started = true;
+        if (xTaskCreate(wifi_prov_watchdog, "wifi_prov_wd", 3072, NULL, 3, NULL) != pdPASS) {
+            ESP_LOGW(TAG, "create wifi_prov_watchdog failed");
+        }
+    }
     // 步骤 1: 初始化底层TCP/IP栈和事件循环
     esp_netif_init();                // 初始化LwIP协议栈
     esp_event_loop_create_default(); // 创建默认事件循环

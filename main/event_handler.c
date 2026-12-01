@@ -194,6 +194,18 @@ void my_wifi_callback(my_wifi_event_t event, void *data) {
         /* 连上 WiFi 即连 broker + 启动 WebRTC：
          * broker 地址优先取 NVS mqtt_host（配网激活保存），无则用默认 MQTT_BROKER_URI；
          * 不依赖 nvsExists("mqtt_host") 判断，避免烧录擦除 NVS 后无法自动连 MQTT */
+        /* ===== MQTT 生命周期（唯一起点）=====
+         * 启动: 只在这里 —— 拿到 IP 才有意义。deinit+init+start 是刻意重建，
+         *       保证断线重连后状态干净（esp_mqtt 的会话/订阅不会残留）。
+         * 停止: 见 WIFI_EVENT_FAILED、msg_handler 的 wifi_config / factory_reset。
+         * 不停止: WIFI_EVENT_DISCONNECTED 不停 MQTT —— 短暂抖动时 esp_mqtt 自己
+         *       的重连(10s 起步退避)比"销毁再建"更平滑，且 GOT_IP 会做一次
+         *       deinit+init 重建，无需在这里提前停。
+         * ⚠️ 真正的坑不是"断开时没停 MQTT"，而是**不该断的时候把 WiFi 断了**：
+         *   esp_wifi_disconnect() 会 abort 全部已建立 TCP，esp_mqtt 立刻报
+         *   `tcp_read error errno=113` + MQTT_EVENT_ERROR；若之后没人把 WiFi 拉
+         *   回来（s_stop_reconnect 未复位），就会变成持续刷错 + 永久离线。
+         *   所以凡是"配网流程里的主动断开"，后面都必须有明确的恢复路径。 */
         mqtt_client_deinit();
         mqtt_client_init(mqtt_event_handler_cb);
         mqtt_client_start();
@@ -206,7 +218,9 @@ void my_wifi_callback(my_wifi_event_t event, void *data) {
     }
     case WIFI_EVENT_DISCONNECTED:
         ESP_LOGI("WIFI", "已断开");
-        /* 断线后重连会重新触发 GOT_IP，需要允许重新启动服务 */
+        /* 断线后重连会重新触发 GOT_IP，需要允许重新启动服务。
+         * ⚠️ 刻意**不**在这里 mqtt_client_deinit()：短暂抖动时让 esp_mqtt 自己重试
+         * 更平滑；真的连不回来会在 WIFI_EVENT_FAILED（重试耗尽）里停掉。 */
         app_services_started = false;
         break;
     case WIFI_EVENT_FAILED:

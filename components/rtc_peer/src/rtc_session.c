@@ -34,6 +34,9 @@
 /* 全局 RTP 发送计数 (单调递增, 不受 rejoin 影响; 供 __query('video') 诊断) */
 uint32_t g_rtp_pkts_sent = 0;
 uint32_t g_rtp_pkt_err = 0;
+/* 发送路径分阶段耗时累计 (send_rtp_raw, 30s 打印一次) */
+static uint32_t g_prof_n, g_prof_srtp, g_prof_dbg, g_prof_retx, g_prof_snd;
+static int64_t  g_prof_t0;
 uint32_t g_rtp_pkt_drop = 0;
 int      g_rtp_last_errno = 0;
 /* TURN 入向分类: [0]=控制响应 [1]=ChannelData [2]=Data Indication [3]=服务器来的其他报文 */
@@ -97,6 +100,11 @@ uint32_t g_turn_rx[4] = {0};
 #define TURN_STATE_ALLOCATED 3
 #define TURN_RTO_MS          600
 #define TURN_MAX_TRIES       6
+/* 401/438 连续重试上限。为什么必须限次: 凭据被拒时服务器永远回 401, 旧代码每次
+ * 都把 turn_tries 清零后立即重发 -> ~40 次/秒的 Allocate 风暴, CPU1 直接被拖到
+ * 30%+ 且串口刷屏。次数预算: ①强制无鉴权的首包必然 401 (挑战) ②带缓存 nonce 的
+ * 鉴权包可能 438 (nonce 过期) ③还失败就是凭据错, 不再浪费。 */
+#define TURN_AUTH_MAX_RETRY  3
 /* TURN 分配保活间隔: Allocate 的 lifetime=600s, RFC 5766 要求客户端在到期前
  * 发 Refresh 续期; 不发的话 10 分钟后服务器直接回收 relay 地址 -> 中继断流且
  * 设备侧没有任何错误日志(服务器静默丢包)。取 300s 留 2x 余量。 */
@@ -137,6 +145,7 @@ struct rtc_session {
      * 按 2.5M 下发码率, 超出 TURN 出口带宽 -> 浏览器 fps 掉到 18。 */
     int     last_send_relay;
     int     tx_dbg_valid;
+    uint32_t tx_dbg_slot;   /* tx_dbg 采样时间片 (500ms) 去重用 */
     struct sockaddr_in last_from;
 
     TaskHandle_t task;
@@ -153,6 +162,7 @@ struct rtc_session {
     int64_t            turn_last_ms;
     int                turn_tries;
     int                turn_437_retry;  /* 本会话 437 连续次数 (防 401/437 死循环) */
+    int                turn_auth_retry; /* 本会话 401/438 连续次数 (防凭据错误时 Allocate 风暴) */
     int                turn_inited;
     /* 新会话的第一次 Allocate **强制无鉴权** (见 turn_alloc_begin): 跨会话缓存的
      * nonce 在公网 TURN 上会被当成「旧分配复用」回 437 或被静默丢弃, 实测会变成
@@ -1320,11 +1330,16 @@ static int send_rtp_raw(rtc_session_t *s, const uint8_t *rtp, int len)
         return -1;
     }
     int enclen = 0;
+    int64_t t0 = esp_timer_get_time();
     if (rtc_srtp_protect(srtp, rtp, len, s->enc, sizeof(s->enc), &enclen) != 0) {
         g_rtp_pkt_err++;
         return -2;
     }
-    if (len >= 12 && enclen >= 12) {
+    int64_t t1 = esp_timer_get_time();
+    if (len >= 12 && enclen >= 12 && (uint32_t)(t1 / 500000) != s->tx_dbg_slot) {
+        /* ⚠️ 这段只给调试面板看, 每包都 snprintf (26 个 %02X 转换) 纯属浪费:
+         * 实测 44us/包 x 200 包/s ≈ 0.9% 单核。改成每 500ms 采样一次。 */
+        s->tx_dbg_slot = (uint32_t)(t1 / 500000);
         snprintf(s->st.tx_dbg, sizeof(s->st.tx_dbg),
                  "len%d/%d P=%02X%02X%02X%02X %02X%02X %02X%02X%02X%02X C=%02X%02X%02X%02X %02X%02X %02X%02X%02X%02X",
                  len, enclen,
@@ -1333,8 +1348,31 @@ static int send_rtp_raw(rtc_session_t *s, const uint8_t *rtp, int len)
                  s->enc[0], s->enc[1], s->enc[2], s->enc[3], s->enc[8], s->enc[9],
                  s->enc[10], s->enc[11], s->enc[12], s->enc[13]);
     }
+    int64_t t2 = esp_timer_get_time();
     retx_store(s, s->enc, enclen);   /* 先入缓存再发: 浏览器可能收到后立即 NACK */
+    int64_t t3 = esp_timer_get_time();
     send_to_peer(s, s->enc, enclen);
+    int64_t t4 = esp_timer_get_time();
+
+    /* 发送路径分阶段剖析 (30s 一行): 实测 1080p25/2M 下每包 ≈857us,
+     * 其中 ~604us 是 SRTP (esp_libsrtp 用的是 Cisco 内部纯软件 AES-ICM +
+     * HMAC-SHA1, 没用 P4 的硬件 AES/SHA), 这就是 pc_send 16~17% 单核的来源。 */
+    g_prof_n++;
+    g_prof_srtp += (uint32_t)(t1 - t0);
+    g_prof_dbg  += (uint32_t)(t2 - t1);
+    g_prof_retx += (uint32_t)(t3 - t2);
+    g_prof_snd  += (uint32_t)(t4 - t3);
+    if (g_prof_t0 == 0) {
+        g_prof_t0 = t4;
+    } else if (t4 - g_prof_t0 >= 30000000) {
+        uint32_t n = g_prof_n ? g_prof_n : 1;
+        ESP_LOGI(TAG, "TX 30s: %u pkt (%.0f/s) per-pkt us: srtp=%u dbg=%u retx=%u sendto=%u",
+                 g_prof_n, g_prof_n * 1000.0f / ((t4 - g_prof_t0) / 1000.0f),
+                 (unsigned)(g_prof_srtp / n), (unsigned)(g_prof_dbg / n),
+                 (unsigned)(g_prof_retx / n), (unsigned)(g_prof_snd / n));
+        g_prof_n = 0; g_prof_srtp = 0; g_prof_dbg = 0; g_prof_retx = 0; g_prof_snd = 0;
+        g_prof_t0 = t4;
+    }
     g_rtp_pkts_sent++;
     s->st.bytes_sent += (uint32_t)enclen;
     return 0;
@@ -1380,6 +1418,9 @@ static inline void rtc_pace_wait(int *pace_us, int64_t *due_us)
      * HZ=100 时只能全程忙等 —— 代价是每帧 ~9ms 忙等 (25fps 占 22% 单核,
      * 实测 pc_send 仅 3~4%、IDLE0 97%, 余量充足)。 */
 #if CONFIG_FREERTOS_HZ >= 1000
+    /* 只有真的还差 >1 tick 才睡。注意: 实测 900us 的 hop 几乎总是被「上一包的
+     * 实际发送耗时」吃掉 (每包 send 本身就要 ~0.8ms), 所以这条分支很少进 ——
+     * pc_send 的 16% 单核主要来自 SRTP+sendto 本身, 不是这里的忙等。 */
     if (wait > 1200) {
         vTaskDelay((TickType_t)((wait - 600) / 1000));
         now = esp_timer_get_time();
@@ -1853,6 +1894,7 @@ static void handle_datagram(rtc_session_t *s, const uint8_t *buf, int len,
                 s->turn_state = TURN_STATE_ALLOCATED;
                 s->turn_tries = 0;
                 s->turn_437_retry = 0;
+                s->turn_auth_retry = 0;
                 s->turn_alloc_ok_ms = now_ms();
                 ESP_LOGI(TAG, "TURN allocated: relay %s:%u lifetime=%u mapped %s:%u",
                          tmp.relay_ip, tmp.relay_port, (unsigned)tmp.lifetime,
@@ -1885,10 +1927,30 @@ static void handle_datagram(rtc_session_t *s, const uint8_t *buf, int len,
                  *    重启会清掉静态缓存)。上面已经把新 nonce 写回缓存, 所以这里
                  *    重试就能带上有效 nonce。 */
                 if (tmp.error_code == 401 || tmp.error_code == 438) {
-                    ESP_LOGI(TAG, "TURN %d (%s), retry with fresh nonce", tmp.error_code,
-                             tmp.error_code == 438 ? "stale nonce" : "unauthorized");
-                    s->turn_tries = 0;
-                    turn_alloc_begin(s);
+                    /* ⚠️ 必须限次: 凭据被拒时服务器会**永远**回 401。旧代码在这里无条件
+                     * `turn_tries = 0` 后立即 turn_alloc_begin(), 于是变成 ~40 次/秒的
+                     * Allocate 风暴 —— 实测 CPU1 busy 从 5% 掉到 30%+ (busy1=31%,
+                     * pc_send=17%), 串口被 "TURN 401" 刷满, 还挤占 media 发送。
+                     * 首个 401 (无鉴权挑战) 和 438 (nonce 过期) 需要重试, 其余情况
+                     * 说明 realm/user/pass 不对, 再重试也没有意义。 */
+                    if (s->turn_auth_retry >= TURN_AUTH_MAX_RETRY) {
+                        ESP_LOGE(TAG, "TURN %d x%d, 放弃本会话 relay (user=%s) —— 检查 TURN 账号/密码",
+                                 tmp.error_code, s->turn_auth_retry, s->turn.username);
+                        s->turn_on = 0;
+                        s->turn_state = TURN_STATE_IDLE;
+                        s->turn_tries = TURN_MAX_TRIES;   /* 让 IDLE 兜底重试也停手 */
+                    } else {
+                        s->turn_auth_retry++;
+                        ESP_LOGI(TAG, "TURN %d (%s), retry with fresh nonce (%d/%d)",
+                                 tmp.error_code,
+                                 tmp.error_code == 438 ? "stale nonce" : "unauthorized",
+                                 s->turn_auth_retry, TURN_AUTH_MAX_RETRY);
+                        s->turn_tries = 0;
+                        /* 不在这里 vTaskDelay: handle_datagram 跑在会话任务里, 阻塞会
+                         * 直接推迟 media pacing。重试次数上限已足够防风暴
+                         * (最多 3 次、每次一个 RTT)。 */
+                        turn_alloc_begin(s);
+                    }
                 } else if (tmp.error_code == 437) {
                     /* 437 Allocation Mismatch (RFC 5766 §6.2): 这个 5 元组上**已经有
                      * 分配**, 服务器拒绝再分配一条。根因不是 nonce —— 每轮都已经
