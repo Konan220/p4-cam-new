@@ -201,16 +201,15 @@ extern int udp_tx_enobufs(void);
  *   目标上限 upper = 平滑后的 REMB × 92%，夹在 [ABR_MIN_BITRATE, 路径硬上限]
  *   → 链路好就自己往上爬，链路差就自己往下掉，静态档位只作为
  *     「还没收到 REMB 时的兜底」和「建连起手值」。
- * 路径硬上限保守取值: 1080p25 再高只是浪费空口；且 4M+ 在 2.4G 上有过事故。
- * ⚠️ 3M 这个上限是实测出来的: HD_MIN_QP=32 时 esp_h264 实际只能吃到 2.8~3.2M。
- *    实测把目标设成 4.6M 时输出反而掉到 13.8KB/帧(2.76M), 而且出现 68KB 的单帧尖峰
- *    (4.4 倍预算) —— 码控想降 QP 被 qp_min 夹住, 预算花不出去还攒成突发。
- *    设 3.3M 时出现过 136ms 的单帧发送 + 半个窗口丢帧(get=750 ok=368)。
- *    3M 目标下输出 15.7~17.0KB/帧(3.1~3.4M)、最大尖峰 68KB、25.0fps 零 skip —— 采用。
- *    要再往上, 必须先降 HD_MIN_QP(见 h264_direct.c 的实测表), 不能只抬上限。 */
-#define ABR_PATH_MAX_P2P     (3072 * 1024)  /* 3M: 打洞直连 (3.3M 实测出现过 136ms 单帧+半窗口丢帧) */
-#define ABR_PATH_MAX_RELAY   (2048 * 1024)  /* 2M: TURN relay 出口更紧 */
-#define ABR_RELAY_TIER_MAX   (1536 * 1024)  /* app 目标 <= 此值视为 relay 档(拿不到快照时兜底) */
+ * 路径硬上限：**P2P 与中继现在同为 1.25M**（用户 2026-12-04：「把 P2P 码率降为
+ *   与中继一样的画质」）。依据见 docs.md §29.26：设备连在 2.4G ch11、PC 在 5G，
+ *   P2P 那一段必然走 2.4G，周期性突发丢包会把 2M 的突发直接打成 0fps。
+ *   历史上 3M 档的代价: pc_send 21~29%/busy1 38%、单帧尖峰 128KB，整机发热明显上升，
+ *   连续播放 20 分钟后卡死 —— 这也是不能再往上抬的理由。
+ *   (再往上必须先降 HD_MIN_QP，否则码控花不掉预算还会攒出 68~128KB 的突发帧。) */
+#define ABR_PATH_MAX_P2P     (1280 * 1024)  /* 1.25M: 打洞直连（与中继同档） */
+#define ABR_PATH_MAX_RELAY   (1280 * 1024)  /* 1.25M: TURN relay 出口更紧 */
+#define ABR_RELAY_TIER_MAX   (1280 * 1024)  /* app 目标 < 此值视为 relay 档(拿不到快照时兜底) */
 #define ABR_REMB_MIN         (800 * 1024)   /* 低于此的 REMB 直接忽略(物理上不可能) */
 #define ABR_REMB_HEADROOM    92             /* 只用到 REMB 的 92%, 留余量 */
 #define ABR_REMB_ALPHA       4              /* EMA: new = (old*3 + sample)/4 */
@@ -226,6 +225,7 @@ static int64_t  s_ab_last_change_ms; /* 上次码率变更时刻 (变更冷却�
 static uint32_t s_ab_enobufs;      /* 上次采样的 ENOBUFS 累计值 */
 static uint32_t s_ab_drops;        /* 上次采样的丢帧累计值 */
 static uint32_t s_ab_nack;         /* 上次采样的视频 NACK 累计值 (算 NACK/s) */
+static uint32_t s_ab_cum;          /* 上次采样的 RR 累计丢包数 (算真实丢包增量) */
 static int64_t  s_last_vid_send_ms;/* 最近一次真正发出视频帧的时刻 (判"有人在看") */
 static bool     s_vid_frame_ready;  /* 上一轮取到了视频帧 -> 发送循环不必 sleep */
 /* 视频帧发送间隔的最大值 (µs), 每 30s 汇总后清零。用于区分「设备侧停发」与
@@ -286,7 +286,7 @@ static void abr_step(webrtc_t *rtc, int64_t now_ms)
     static rtc_link_debug_t dbg;      /* 结构较大, 不放任务栈 */
     rtc_link_get_debug(&dbg);
     bool snap_ok = (dbg.remote_port != 0);
-    bool relay_now = snap_ok ? (dbg.relay_path != 0) : (app <= ABR_RELAY_TIER_MAX);
+    bool relay_now = snap_ok ? (dbg.relay_path != 0) : (app < ABR_PATH_MAX_P2P);
     /* ⚠️ relay 判定用的是 rtc_session_is_relay() = last_send_relay, 那是**逐包**刷新的
      * 标志(还没有媒体包时恒为 0, 回落成 Send Indication 时也会翻)。拿它直接当路径会抖。
      * 处理: 见过 relay 就粘住, 直到下次重新武装。 */
@@ -316,7 +316,10 @@ static void abr_step(webrtc_t *rtc, int64_t now_ms)
         upper = ABR_MIN_BITRATE;
     }
     s_ab_upper = upper;
-    uint32_t floor = abr_floor(upper);
+    /* 地板按**静态档位**算, 不按动态 upper: upper 会被 REMB 的瞬时下探带着走,
+     * 那样一次抖动就能把码率一路压到 600k（画面直接糊）。按档位算 => 2M 档地板固定
+     * 1.5M，与 2026-10 验证过的老行为一致。 */
+    uint32_t floor = abr_floor(app);
 
     /* 应用层档位变了 (新连接/换路径) -> 重新武装。
      * ⚠️ 不重新武装的话 s_ab_cur 会残留上一条会话降档后的值, 新会话一受压就从
@@ -334,6 +337,9 @@ static void abr_step(webrtc_t *rtc, int64_t now_ms)
         s_ab_clean_wins = 0;
         s_ab_armed_ms = now_ms;
         s_ab_last_change_ms = now_ms;
+        /* 新会话的基线: 不重置的话第一轮会把整条历史 NACK / cum 当成「刚刚发生」 */
+        rtc_link_rr_stats(NULL, &s_ab_cum, NULL, NULL);
+        s_ab_nack = rtc_link_nack_count();
         v4l2_m2m_set_bitrate((int)s_ab_cur);
         ESP_LOGI(TAG, "ABR armed: tier=%ukbps start=%ukbps upper=%ukbps floor=%ukbps path=%s",
                  (unsigned)(app / 1024), (unsigned)(s_ab_cur / 1024),
@@ -353,16 +359,26 @@ static void abr_step(webrtc_t *rtc, int64_t now_ms)
     /* ---- 主控制信号: 接收端 RR 的真实丢包率 + NACK 速率 (V821 的做法) ----
      * ⚠️ 之前 ABR 只看 ENOBUFS 和本地丢帧, 而 ENOBUFS 经 esp_hosted 被 C5 吞掉、
      *    本地队列也没丢 —— 于是链路已经在丢包了 ABR 还一无所知, 干看着画质掉。
-     *    RR 是设备端唯一能拿到的空口真实丢包反馈。 */
-    uint32_t rr_frac = 0, rr_cnt = 0;
-    rtc_link_rr_stats(&rr_frac, NULL, &rr_cnt, NULL);
+     *    RR 是设备端唯一能拿到的空口真实丢包反馈。
+     * ⚠️⚠️ NACK 速率**不能单独当拥塞证据**: 本链路实测 fl=0.00%、cum 5s 内几乎不涨,
+     *    而 nack 仍稳定 10~40/s —— 那是包晚到(抖动)被对端提前点名, 原包随后就到。
+     *    按 nack 降档会让 ABR 每 10~30s 重配一次编码器, 而每次重配都造成一次
+     *    ~110ms 的发帧空洞(VID 30s 的 gapmax 实测 107~119ms), 空洞后的补发又制造
+     *    更多乱序和 NACK —— 自持的抖动环, 这才是「fps 忽高忽低、偶发定格」的来源。
+     *    所以只有在 cum 真的在涨(有包补不回来)时, 才把 nack 当压力信号。 */
+    uint32_t rr_frac = 0, rr_cnt = 0, rr_cum = 0;
+    rtc_link_rr_stats(&rr_frac, &rr_cum, &rr_cnt, NULL);
     uint32_t frac_pct = rr_frac * 100 / 256;         /* 0~255 -> 百分比 */
+    uint32_t cum_d = (rr_cum >= s_ab_cum) ? (rr_cum - s_ab_cum) : 0;
+    s_ab_cum = rr_cum;
     uint32_t nack_now = rtc_link_nack_count();
     uint32_t nack_d = (nack_now >= s_ab_nack) ? (nack_now - s_ab_nack) : 0;
     s_ab_nack = nack_now;
     uint32_t nack_per_s = nack_d / 5;                /* 5s 窗口 -> 每秒 */
-    bool heavy = (frac_pct >= 8) || (nack_per_s >= 25) || (enobufs_d >= ABR_PRESSURE_ENOBUFS);
-    bool light = (frac_pct >= 2) || (nack_per_s >= 10);
+    bool lossy = (cum_d >= 3);
+    bool heavy = (frac_pct >= 8) || (lossy && nack_per_s >= 25) ||
+                 (enobufs_d >= ABR_PRESSURE_ENOBUFS);
+    bool light = (frac_pct >= 2) || (lossy && nack_per_s >= 10);
 
     uint32_t next = s_ab_cur;
     const char *why = NULL;
@@ -398,12 +414,18 @@ static void abr_step(webrtc_t *rtc, int64_t now_ms)
     }
     /* 地板只用来「挡住继续下降」, 绝不能反过来把码率往上抬: relay 档起手是 1.25M、
      * 而地板是 1.5M, 无条件夹地板会在没有任压力信号的情况下把码率顶上去, 还会打出
-     * 一条无原因的 "ABR ? -> 1536kbps"。 */
+     * 一条无原因的 "ABR ? -> 1536kbps"。
+     * ⚠️⚠️ 但 upper 必须夹在**地板之上**再收口: 原来的顺序是先夹地板、再用 upper
+     *   收口, upper<floor 时后者把地板整个抹掉 —— 实测 REMB 崩到 46k 时控制环
+     *   就是这样一路 ×3/4 掉到 600k 硬下限 (ABR 30s: cur=973k upper=973k
+     *   floor=1536k), 画面变成幻灯片, 用户感知就是"卡死"。REMB 在这个区间不是
+     *   带宽估计而是丢包估计崩了, 跟它走毫无意义。 */
+    uint32_t cap = (upper < floor) ? floor : upper;
     if (next < s_ab_cur && next < floor) {
         next = floor;
     }
-    if (next > upper) {
-        next = upper;
+    if (next > cap) {
+        next = cap;
     }
     if (!why || next == s_ab_cur || now_ms - s_ab_last_change_ms < ABR_CHANGE_HOLD_MS) {
         return;
@@ -416,9 +438,9 @@ static void abr_step(webrtc_t *rtc, int64_t now_ms)
                  (unsigned)(s_ab_cur / 1024), (unsigned)(upper / 1024),
                  (unsigned)(s_remb_avg / 1024), (unsigned)(floor / 1024));
     } else {
-        ESP_LOGW(TAG, "ABR %s -> %ukbps (rr=%u%% nack=%u/s enobufs+%u rr_cnt=%u upper=%uk remb=%uk)",
+        ESP_LOGW(TAG, "ABR %s -> %ukbps (rr=%u%% cum+%u nack=%u/s enobufs+%u rr_cnt=%u upper=%uk remb=%uk)",
                  why ? why : "?", (unsigned)(s_ab_cur / 1024), (unsigned)frac_pct,
-                 (unsigned)nack_per_s, (unsigned)enobufs_d, (unsigned)rr_cnt,
+                 (unsigned)cum_d, (unsigned)nack_per_s, (unsigned)enobufs_d, (unsigned)rr_cnt,
                  (unsigned)(upper / 1024), (unsigned)(s_remb_avg / 1024));
     }
 }
@@ -781,7 +803,7 @@ void media_send_task(void *arg)
                     ESP_LOGI(TAG, "ABR 30s: cur=%uk upper=%uk tier=%uk remb=%uk floor=%uk wins=%d gated=%d path=%s",
                              (unsigned)(s_ab_cur / 1024), (unsigned)(s_ab_upper / 1024),
                              (unsigned)(s_ab_ceiling / 1024), (unsigned)(s_remb_avg / 1024),
-                             (unsigned)(abr_floor(s_ab_upper) / 1024), s_ab_clean_wins,
+                             (unsigned)(abr_floor(s_ab_ceiling) / 1024), s_ab_clean_wins,
                              (esp_timer_get_time() / 1000 - s_last_vid_send_ms) > 3000,
                              s_ab_relay ? "RELAY" : "P2P");
                     /* 接收侧真值 (浏览器 RR + NACK + 重传): 这是唯一不受本机日志影响的
@@ -790,6 +812,7 @@ void media_send_task(void *arg)
                     {
                         static uint32_t s_last_nack = 0, s_last_retx_ok = 0, s_last_retx_miss = 0;
                         static uint32_t s_last_pli = 0, s_last_txf = 0, s_last_txp = 0;
+                        static uint32_t s_last_sdrop = 0, s_last_txerr = 0;
                         uint32_t fl = 0, cl = 0, rn = 0, jit = 0, rtx_ok = 0, rtx_miss = 0;
                         uint32_t rtx_future = 0, rtx_old = 0, txf = 0, txp = 0;
                         rtc_link_rr_stats(&fl, &cl, &rn, &jit);
@@ -797,30 +820,41 @@ void media_send_task(void *arg)
                         rtc_link_tx_counters(&txf, &txp);
                         uint32_t nk = rtc_link_nack_count();
                         uint32_t pl = rtc_link_pli_count();
-                        uint32_t rl_lim = 0, rl_nf = 0, rl_back = 0;
-                        rtc_link_retx_stats_alt(&rl_lim, &rl_nf, &rl_back);
-                        static uint32_t s_last_lim = 0, s_last_nf = 0;
+                        uint32_t rl_lim = 0, rl_nf = 0, rl_back = 0, rl_dup = 0;
+                        rtc_link_retx_stats_alt(&rl_lim, &rl_nf, &rl_back, &rl_dup);
+                        static uint32_t s_last_lim = 0, s_last_nf = 0, s_last_dup = 0;
+                        /* sd = 本机 sendto() 最终失败(ENOBUFS/EAGAIN/EIO, esp_hosted 会
+                         * 吞掉上游错误, 只能靠这里看); te = 其他 errno。
+                         * tx=+Nf/+Mp 是「交出去的包」, 浏览器 inbound 只看到其中一部分时,
+                         * sd 涨 = 丢在自家发送路径, 而不是空口。 */
+                        rtc_link_debug_t dbg2;
+                        rtc_link_get_debug(&dbg2);
                         ESP_LOGI(TAG, "RX 30s: rr=%u fl=%.2f%% cum=%u jit=%ums nack=+%u "
-                                      "retx=+%u/+%u (miss%u f%u o%u lim+%u nf+%u back%u) pli=+%u remb=%uk "
-                                      "tx=+%uf/+%up",
+                                      "retx=+%u/+%u (miss%u f%u o%u lim+%u nf+%u dup+%u back%u) pli=+%u remb=%uk "
+                                      "tx=+%uf/+%up sd=+%u te=+%u",
                                  (unsigned)rn, (double)fl * 100.0 / 256.0, (unsigned)cl,
                                  (unsigned)(jit / 90), (unsigned)(nk - s_last_nack),
                                  (unsigned)(rtx_ok - s_last_retx_ok),
                                  (unsigned)(rtx_miss - s_last_retx_miss), (unsigned)rtx_miss,
                                  (unsigned)rtx_future, (unsigned)rtx_old,
                                  (unsigned)(rl_lim - s_last_lim), (unsigned)(rl_nf - s_last_nf),
-                                 (unsigned)rl_back,
+                                 (unsigned)(rl_dup - s_last_dup), (unsigned)rl_back,
                                  (unsigned)(pl - s_last_pli),
                                  (unsigned)(rtc_link_remb_bps() / 1024),
-                                 (unsigned)(txf - s_last_txf), (unsigned)(txp - s_last_txp));
+                                 (unsigned)(txf - s_last_txf), (unsigned)(txp - s_last_txp),
+                                 (unsigned)(dbg2.sdrop - s_last_sdrop),
+                                 (unsigned)(dbg2.tx_err - s_last_txerr));
                         s_last_nack = nk;
                         s_last_retx_ok = rtx_ok;
                         s_last_retx_miss = rtx_miss;
                         s_last_lim = rl_lim;
                         s_last_nf = rl_nf;
+                        s_last_dup = rl_dup;
                         s_last_pli = pl;
                         s_last_txf = txf;
                         s_last_txp = txp;
+                        s_last_sdrop = dbg2.sdrop;
+                        s_last_txerr = dbg2.tx_err;
                         /* 内存台账 (产品约束: 视频应用 PSRAM 占用 <= 16MB)。
                          * psram_used = 32MB - free, 含 V4L2 采集缓冲/发送池/编码输出/
                          * 重传缓存/lwIP/esp_hosted/BLE 等全部 PSRAM 消费者。 */
@@ -833,6 +867,16 @@ void media_send_task(void *arg)
                                  (unsigned)(pt / 1024), (unsigned)(pf / 1024),
                                  (unsigned)(pm / 1024), (unsigned)((pt - pf) / 1024),
                                  (unsigned)(inf / 1024));
+                        /* ICE 台账 (2026-12-04): 「checklist 起来了却一个 pair OK 都没有」
+                         * 时, 必须能区分是「一个检查都没发出去」还是「发了但一个响应都没回」。
+                         * sent=0 -> 发送侧/候选问题; sent>0 而 recv=0 -> 对端丢弃(鉴权/用户名)
+                         * 或路径不通。 */
+                        {
+                            ESP_LOGI(TAG, "ICE 30s: sent=%u recv=%u fail=%u pairs=%u sel=%d rtt=%ums",
+                                     (unsigned)dbg2.ice_sent, (unsigned)dbg2.ice_recv,
+                                     (unsigned)dbg2.ice_fail, (unsigned)dbg2.ice_pairs,
+                                     dbg2.ice_selected, (unsigned)dbg2.rtt_ms);
+                        }
                     }
 #endif
                     win30_start = now;

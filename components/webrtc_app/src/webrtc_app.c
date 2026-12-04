@@ -216,16 +216,18 @@ static void webrtc_thread_scheduler(const char *thread_name, media_lib_thread_cf
     }
 }
 
-/* 码率分档 (2026-12-01 从 2M 抬到 3M)
- *   历史: 2026-10-26 曾因 2.4G 上行撑不住 4M(enobufs 堆积/丢包/MQTT 心跳超时) 统一压到 2M。
- *   抬回 3M 的依据(同一台设备、-O2 + 日志瘦身后实测): enobufs=0、sdio_write=1%、
- *   pc_send=14%/单核、rtt 8~20ms、浏览器 REMB 报 2.0~3.7M，而编码器输出正好贴着
- *   2M 预算(10.4KB/帧 ×25)，瓶颈已从链路变成档位本身。
- *   只抬到 3M 而不是当年的 4M。分辨率保持 1920x1080，不动。
- *   再弱的链路仍由 ABR 降档兜底(见 abr_floor: ceiling×3/4 但上夹 1.5M，所以 3M 档
- *   在受压时能一路回到原来的 1.5M 水平，不会卡在比旧上限更高的位置)。 */
-#define LAN_BITRATE    (3 * 1024 * 1024)      /* 3M: 局域网直连（上限） */
-#define VIDEO_BITRATE  (3 * 1024 * 1024)      /* 3M: 公网 P2P */
+/* 码率分档
+ *   历史: 2026-10-26 因 4M 撑不住压到 2M；2026-12-01 曾抬到 3M 验证智能码率，
+ *   实测 3~3.3M 时 pc_send 21~29%/busy1 38%、单帧尖峰 128KB、整机发热明显上升，
+ *   连续播放 20 分钟后出现卡死 -> 2026-12-04 把上限锁回 2M。
+ *   2026-12-04（本轮）用户要求 **P2P 与中继同画质** -> 直连档也降到 1280k。
+ *   原因见 docs.md §29.26：设备侧实测连在 2.4G ch11（RSSI -37）而 PC 在 5G，
+ *   P2P 的那一段永远走 2.4G 空口，周期性 0.5~1.5s 的突发丢包（每 5s 丢 100~300 包）
+ *   会把 2M 的突发直接打成 0fps；降到 1.25M 后包率 -37%、单帧尖峰更小，
+ *   突发来临时浏览器抖动缓冲能扛过去。
+ *   分辨率保持 1920x1080，只限码率，不动分辨率。 */
+#define LAN_BITRATE    (1280 * 1024)          /* 1.25M: 局域网直连（与中继同画质） */
+#define VIDEO_BITRATE  (1280 * 1024)          /* 1.25M: 公网 P2P */
 #define RELAY_BITRATE  (1280 * 1024)          /* 1.25M: TURN relay 连接 */
 
 static int webrtc_event_handler(esp_webrtc_event_t *event, void *ctx)

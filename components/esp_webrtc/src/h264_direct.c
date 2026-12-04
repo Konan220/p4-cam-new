@@ -106,8 +106,11 @@
 #define ENC_OUT_SIZE    (256 * 1024)
 
 /* 直连模式的编码参数: 这里 BITRATE 就是真实目标码率 (不再有 M2M 的 fps==GOP 陷阱)。
- * 2Mbps / 1080p25 / GOP 120(4.8s) / QP 32..48 (下限由码控稳定性决定, 见 HD_MIN_QP)。 */
-#define HD_BITRATE      (2048 * 1024)
+ * 1.25Mbps / 1080p25 / GOP 120(4.8s) / QP 36..48
+ * ⚠️ 2026-12-04 从 2M 降到 1.25M: 与中继档统一（用户要求「P2P 与中继同画质」）。
+ *   这是**建连起手值**，link up 后 app 会按路径再下发一次同样的 1280k，
+ *   降下来的目的是别在 warm-up 阶段先按 2M 攒出一波突发。 */
+#define HD_BITRATE      (1280 * 1024)
 /* GOP 60@25fps = 2.4s。1080p 的 IDR 实测 50~73KB, 在 1.75Mbps 中继链路上要占
  * 0.25~0.35s 空口时间 (= 6~9 帧的量), 太密就必然丢包: GOP=30(1.2s) 实测 30s 内
  * 20 个 IDR、qfull=8、浏览器丢包 3.7%。首帧不依赖 GOP (fast_start/join 强制 IDR),
@@ -135,11 +138,18 @@
  *
  * 取值实测 (1080p25 / 目标 2M / 同一场景):
  *   qp_min=26: size=10.5KB/f(2.1M) maxKB=138 sndmax=128ms gapmax=134ms nack=15~429
- *   qp_min=32: size=10.0KB/f(2.1M) maxKB=43  sndmax=31ms  gapmax=62ms  nack=7~15  ← 采用
- *   qp_min=36: size=4.1KB/f(0.8M)  maxKB=0   sndmax=20ms  gapmax=56ms  nack=1~3
- * 32 是唯一同时保住满码率(画质不变)又把超发尖峰削掉 3 倍的取值 —— 36 虽然更平滑,
- * 但码控被夹住后只能输出 0.8M, 画面明显变糊。 */
-#define HD_MIN_QP       32
+ *   qp_min=32: size=10.0KB/f(2.1M) maxKB=43  sndmax=31ms  gapmax=62ms  nack=7~15
+ *   qp_min=36: size=4.1KB/f(0.8M)  maxKB=0   sndmax=20ms  gapmax=56ms  nack=1~3   ← 采用
+ *
+ * ⚠️⚠️ 2026-12-04 从 32 改成 36: 用户明确要求「稳定优先」。
+ *   32 在老链路(2M/900us)上 maxKB=43 还能接受, 但在 relay 档(1.25M/2900us)实测
+ *   冒出 **78KB 单帧 + sndmax=168ms + gapmax=177ms** —— 一个 78KB 帧要发 52 个包
+ *   ×2900us ≈ 148ms, 期间不出别的帧, 浏览器抖动缓冲直接饿死(表现为 fps 5~9)。
+ *   36 是项目实测里**唯一零尖峰**的一档(maxKB=0 / sndmax=20ms / gapmax=56ms /
+ *   nack=1~3), 代价是码控被 qp_min 夹住后只输出约 0.8M, 画面会明显变软。
+ *   这是有意的权衡: 先稳住不卡、不丢包, 之后若要提画质应走
+ *   「qp_min 降 + 大帧短 pacing」的组合做 A/B, 不要单独把 qp_min 调回去。 */
+#define HD_MIN_QP       36
 #define HD_MAX_QP       M2M_MAX_QP
 
 /* 关键帧全局限频。

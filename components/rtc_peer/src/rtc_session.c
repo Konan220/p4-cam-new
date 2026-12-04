@@ -110,6 +110,9 @@ uint32_t g_turn_rx[4] = {0};
  * 设备侧没有任何错误日志(服务器静默丢包)。取 300s 留 2x 余量。 */
 #define TURN_REFRESH_MS      (300 * 1000)
 #define TURN_CHANNEL         0x4000
+/* CreatePermission 目标缓存容量: 浏览器通常给 2 条 relay 候选(UDP/TCP), 留 4 个槽足够,
+ * 超了覆盖最旧的。见 struct 里 turn_perm_ips 的说明。 */
+#define TURN_PERM_MAX        4
 
 struct rtc_session {
     rtc_session_cfg_t cfg;
@@ -144,6 +147,7 @@ struct rtc_session {
      * TURN 控制响应刷成服务器控制端口 -> 比较必失败 -> 中继被误判成 P2P,
      * 按 2.5M 下发码率, 超出 TURN 出口带宽 -> 浏览器 fps 掉到 18。 */
     int     last_send_relay;
+    int     path_relay_latch;   /* 一旦确认为 relay 就保持, 避免 pacing/码率档逐包抖动 */
     int     tx_dbg_valid;
     uint32_t tx_dbg_slot;   /* tx_dbg 采样时间片 (500ms) 去重用 */
     struct sockaddr_in last_from;
@@ -176,6 +180,17 @@ struct rtc_session {
     uint16_t           remote_relay_port;
     uint32_t           remote_relay_ip_be;   /* 预解析的二进制地址: 避免每包 snprintf+strcmp */
     int64_t            turn_perm_ms;   /* 上次 CreatePermission 时刻 (60s 刷新) */
+    /* 已授权过的对端目标 (IP:port) 小缓存。
+     * ⚠️ 本 TURN 服务器实际是**按 (IP,port)** 校验 permission 的(比 RFC 5766 更严)，
+     *    所以端口变化必须补发；但浏览器会给多条 relay 候选(同 IP 不同端口)，
+     *    ICE_REVIVE_MS=1.2s 复活失败 pair 时目标会在两条之间来回切 ——
+     *    只按 (IP,port) 判变化会变成每秒重发。用这个小缓存两者兼顾：
+     *    每个目标只授权一次，切换时命中缓存直接跳过。 */
+    char               turn_perm_ips[TURN_PERM_MAX][46];
+    uint16_t           turn_perm_ports[TURN_PERM_MAX];
+    int                turn_perm_n;
+    int                turn_perm_next;
+    bool               turn_perm_info_done;  /* PERMISSION_OK 是否已经打过一次 INFO */
     int64_t            turn_alloc_ok_ms; /* 上次 Allocate/Refresh 成功时刻 */
     uint16_t           turn_chan;       /* >0 = 已 ChannelBind */
     uint8_t            turn_txbuf[RTC_PKT_MAX + 128];
@@ -521,26 +536,59 @@ static int turn_warm_park(rtc_session_t *s)
     return 1;
 }
 
-/* 对 peer 建立 permission + ChannelBind (幂等, 目标变化时重建) */
+/* 对 peer 建立 permission (幂等: 同一目标只授权一次)
+ *
+ * ⚠️⚠️ 判据 = **(IP, port)**, 并且用一个 4 槽小缓存记住已授权过的目标。
+ *   1) 本 TURN 服务器实际是**按 (IP, port)** 校验 permission 的(比 RFC 5766 更严)。
+ *      只按 IP 判变化会导致 ICE 换到另一条 relay 候选(同 IP 不同 port)时不再补授权,
+ *      媒体被服务器静默丢弃 —— 实测表现为「连上几秒后就定格」。
+ *   2) 但浏览器常给**多条** relay 候选(UDP + TCP 两次分配, 同 IP 不同 port),
+ *      而 ICE_REVIVE_MS=1.2s 会不停复活那条走不通的 pair, 目标在两条 port 之间来回切。
+ *      若无缓存, 每次都判"变了" -> 每秒 1~2 次 CreatePermission 贯穿整个会话
+ *      (串口上就是「TURN permission ok 一直在打印」)。
+ *   缓存让每个目标各自只授权一次, 来回切换时命中缓存直接 return —— 两个问题一起解决。
+ */
+static bool turn_perm_known(const rtc_session_t *s, const char *ip, uint16_t port)
+{
+    for (int i = 0; i < s->turn_perm_n; i++) {
+        if (s->turn_perm_ports[i] == port && strcmp(s->turn_perm_ips[i], ip) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void turn_perm_remember(rtc_session_t *s, const char *ip, uint16_t port)
+{
+    int slot;
+    if (s->turn_perm_n < TURN_PERM_MAX) {
+        slot = s->turn_perm_n++;
+    } else {
+        slot = s->turn_perm_next;
+        s->turn_perm_next = (s->turn_perm_next + 1) % TURN_PERM_MAX;
+    }
+    snprintf(s->turn_perm_ips[slot], sizeof(s->turn_perm_ips[slot]), "%s", ip);
+    s->turn_perm_ports[slot] = port;
+}
+
 static void turn_peer_prepare(rtc_session_t *s, const char *peer_ip, uint16_t peer_port)
 {
     if (s->turn_state != TURN_STATE_ALLOCATED) {
         return;
     }
-    bool peer_changed = (strcmp(peer_ip, s->turn_peer_ip) != 0 ||
-                         s->turn_peer_port != peer_port);
-    if (!peer_changed && s->turn_perm_ms != 0) {
+    if (s->turn_perm_ms != 0 && turn_perm_known(s, peer_ip, peer_port)) {
+        /* 该目标已授权: 端口/地址来回切也不重发 */
+        s->turn_peer_port = peer_port;
         return;
     }
-    if (peer_changed) {
-        /* ⚠️ peer 变了必须解绑: ChannelBind 绑的就是**此刻**的 peer 地址, 而
-         * RFC 5766 里 channel 一旦绑定无法改绑 (只能解绑)。若继续用旧 channel,
-         * TURN 服务器会把包转发到已经失效的旧地址 —— 表现为「连上了但没画面」。
-         * 这里把 turn_chan 清零, send_raw_to 会自动回落到 Send Indication
-         * (每包都带 XOR-PEER-ADDRESS, 目标永远最新), 随后重新绑定。 */
-        if (s->turn_chan != 0) {
-            ESP_LOGW(TAG, "TURN peer changed -> drop channel bind, fallback to Send Indication");
-        }
+    bool ip_changed = (strcmp(peer_ip, s->turn_peer_ip) != 0);
+    bool port_changed = (s->turn_peer_port != peer_port);
+    if (ip_changed || port_changed) {
+        /* 地址变了: ChannelBind 绑的是**此刻**的 peer 地址, 而 RFC 5766 里 channel
+         * 一旦绑定无法改绑 (只能解绑)。若继续用旧 channel, TURN 服务器会把包转发到
+         * 已经失效的旧地址 —— 表现为「连上了但没画面」。这里把 turn_chan 清零,
+         * send_raw_to 会自动回落到 Send Indication (每包都带 XOR-PEER-ADDRESS,
+         * 目标永远最新)。 */
         s->turn_chan = 0;
     }
     snprintf(s->turn_peer_ip, sizeof(s->turn_peer_ip), "%s", peer_ip);
@@ -550,7 +598,8 @@ static void turn_peer_prepare(rtc_session_t *s, const char *peer_ip, uint16_t pe
     if (rtc_turn_create_permission_request(&s->turn, peer_ip, b, sizeof(b), &n) == 0 && n > 0) {
         turn_send_ctl(s, b, n);
         s->turn_perm_ms = now_ms();
-        ESP_LOGD(TAG, "TURN CreatePermission -> %s", peer_ip);
+        turn_perm_remember(s, peer_ip, peer_port);
+        ESP_LOGD(TAG, "TURN CreatePermission -> %s:%u", peer_ip, (unsigned)peer_port);
     }
     /* ChannelBind: 理论上绑定后媒体包走 ChannelData (4 字节头) 而非 Send Indication
      * (36 字节头), 每包省 32 字节 ≈ 2.6% 带宽。
@@ -590,14 +639,35 @@ static int to_is_remote_relay(const rtc_session_t *s, const struct sockaddr_in *
     return 0;
 }
 
-/* 当前是否真的走 TURN 中继: 最近收包的对端地址就是远端 relay 候选地址。
- * 用于按真实路径分档码率 —— 打洞直连是端到端链路, 不该被 TURN 出口带宽限制。 */
+/* 当前是否真的走 TURN 中继。
+ *
+ * ⚠️⚠️ 判据必须是「**选中 pair** 的候选类型」, 不能用 last_send_relay(逐包刷新的
+ *    "最近一次发送路径")。它只在 send_raw_to 里按目标地址翻牌, 而 ICE 检查包、回包、
+ *    重传都可能把目标切到别的候选 —— 实测后果: relay 会话被误判成 P2P, 于是码率按 2M
+ *    走(而不是 1.25M)、pacing 用 900us/包(而不是 2900us), 等于把 2Mbps 硬灌进 TURN
+ *    出口 -> 疯狂丢包、NACK 风暴。
+ * ⚠️ 另外 selected 可能长期为 -1(见 rtc_ice_checklist.c 步骤 4 的说明)。此时不能再回
+ *    到逐包标志, 否则 pacing/码率档会**逐包抖动**(同一会话里 900/2900us 交替),
+ *    比稳定地选错更糟。用 path_relay_latch 把它"粘住": 一旦确认为 relay 就保持。 */
 int rtc_session_is_relay(const rtc_session_t *s)
 {
     if (s == NULL) {
         return 0;
     }
-    return s->last_send_relay;
+    rtc_session_t *m = (rtc_session_t *)s;   /* 只写内部的 latch 缓存 */
+    const rtc_ice_pair_t *p = rtc_ice_checklist_selected(&s->ice);
+    if (p != NULL) {
+        int relay = (p->remote.type == RTC_CAND_RELAY);
+        if (!relay && p->local_idx >= 0 && p->local_idx < s->ice.n_local &&
+            s->ice.local[p->local_idx].type == RTC_CAND_RELAY) {
+            relay = 1;
+        }
+        if (relay) {
+            m->path_relay_latch = 1;
+        }
+        return relay;
+    }
+    return m->path_relay_latch;
 }
 
 /* 统一发送: 仅当目标是远端 relay 候选且本端已 Allocate 时经 TURN 转发。
@@ -695,6 +765,24 @@ static void send_raw_to(rtc_session_t *s, const uint8_t *buf, int len,
     }
 }
 
+/* 同网段判定 (只比前 3 个 octet): 家用/办公 LAN 基本都是 /24。
+ * 用于在 ICE 没选路时判断「对端的 host 候选是不是真的在我这条链路上」。 */
+static bool same_subnet24(const char *a, const char *b)
+{
+    if (a == NULL || b == NULL) {
+        return false;
+    }
+    int dots = 0;
+    for (int i = 0;; i++) {
+        if (a[i] == '\0' || b[i] == '\0' || a[i] != b[i]) {
+            return false;
+        }
+        if (a[i] == '.' && ++dots == 3) {
+            return true;
+        }
+    }
+}
+
 static int peer_addr(rtc_session_t *s, struct sockaddr_in *out)
 {
     const rtc_ice_pair_t *p = rtc_ice_checklist_selected(&s->ice);
@@ -705,8 +793,30 @@ static int peer_addr(rtc_session_t *s, struct sockaddr_in *out)
         out->sin_addr.s_addr = inet_addr(p->remote.ip);
         return 0;
     }
-    /* ICE 未完成前, 用最近一次收到对端报文的源地址 (对端已选定路径) */
+    /* ICE 未完成前, 用最近一次收到对端报文的源地址 (对端已选定路径)。
+     * ⚠️⚠️ 但 last_from 可能是**公网/中继**地址 (浏览器的 srflx 候选、或 TURN 的转发
+     * 源): 同局域网下把媒体灌到自己的公网映射上要走 NAT 回环, 实测丢包暴涨、
+     * RTT 冲到 500ms、30s 内 REMB 崩到 46k —— 用户感知就是"卡死"。
+     * 因此只要对端有一条 **host 候选落在我们自己的网段**上, 就直接用它:
+     * 那正是浏览器同一个 UDP socket 的局域网地址, 不存在回环问题。
+     * 对端真的在公网时它的 host 候选是它自己的内网地址, 网段对不上 -> 仍走 last_from。 */
     if (s->has_last_from) {
+        char lf[46];
+        ip4_str(ntohl(s->last_from.sin_addr.s_addr), lf, sizeof(lf));
+        if (same_subnet24(lf, s->local_ip)) {
+            *out = s->last_from;
+            return 0;
+        }
+        for (int i = 0; i < s->ice.n_pairs; i++) {
+            const rtc_ice_pair_t *q = &s->ice.pairs[i];
+            if (q->remote.type == RTC_CAND_HOST && same_subnet24(q->remote.ip, s->local_ip)) {
+                memset(out, 0, sizeof(*out));
+                out->sin_family = AF_INET;
+                out->sin_port = htons(q->remote.port);
+                out->sin_addr.s_addr = inet_addr(q->remote.ip);
+                return 0;
+            }
+        }
         *out = s->last_from;
         return 0;
     }
@@ -1147,6 +1257,7 @@ typedef struct {
     uint32_t ssrc;                  /* 必须按 SSRC 区分: 视频 266 包/s 与音频 50 包/s
                                      * 的 seq 是不同域, 只比 seq 会把音频 NACK 误当视频。 */
     volatile uint8_t valid;     /* 0=当前槽无效(正在覆盖) */
+    int64_t  retx_ms;           /* 最近一次重传本槽的时刻 (0 = 从未重传), 用于去重 */
     uint8_t  data[RTC_RETX_PKTMAX];
 } rtc_retx_slot_t;
 
@@ -1167,6 +1278,9 @@ static SemaphoreHandle_t s_retx_mtx = NULL;
  * 故按 rtc_session_is_relay() 分档: 中继 50, 直连 150。 */
 #define RETX_MAX_PER_SEC      50
 #define RETX_MAX_PER_SEC_P2P  400
+/* 同一 seq 的重传去重窗口 (ms)。Chrome 会在一个 RTT 内重复点名同一个包,
+ * 实测正常态 cum 只涨 3/s 而重传 43/s —— 多出来的都是「已经在飞」的重复补齐。 */
+#define RTC_RETX_DUP_MS       30
 static int64_t s_retx_win_ms = 0;
 static int     s_retx_win_cnt = 0;
 uint32_t g_retx_ok = 0;                  /* 成功重传包数 */
@@ -1184,6 +1298,8 @@ uint32_t g_retx_backmax = 0;
  * old 为主则说明缓存太浅 / 浏览器 NACK 太晚。 */
 uint32_t g_retx_future = 0;
 uint32_t g_retx_old = 0;
+/* 去重命中数: 同一 seq 在一个 RTT 内被反复 NACK, 只补发第一次。 */
+uint32_t g_retx_dup = 0;
 uint32_t g_retx_req = 0;                 /* 最后一次 NACK 请求的 seq */
 uint32_t g_retx_ssrc = 0;                /* 最后一次 NACK 的 media SSRC */
 
@@ -1203,6 +1319,7 @@ static void retx_reset(void)
     s_retx_head = 0;
     g_retx_ok = 0;
     g_retx_miss = 0;
+    g_retx_dup = 0;
     if (s_retx_mtx != NULL) {
         xSemaphoreGive(s_retx_mtx);
     }
@@ -1242,6 +1359,7 @@ static void retx_store(const rtc_session_t *s, const uint8_t *pkt, int len)
     s_retx[i].seq = (uint16_t)(((uint16_t)pkt[2] << 8) | pkt[3]);
     s_retx[i].ssrc = ((uint32_t)pkt[8] << 24) | ((uint32_t)pkt[9] << 16) |
                      ((uint32_t)pkt[10] << 8) | (uint32_t)pkt[11];
+    s_retx[i].retx_ms = 0;
     s_retx[i].valid = 1;
     g_retx_last = s_retx[i].seq;
     g_retx_stored++;
@@ -1291,6 +1409,20 @@ static void retx_send(rtc_session_t *s, uint32_t ssrc, uint16_t seq)
             idx += RTC_RETX_SLOTS;
         }
         if (s_retx[idx].valid && s_retx[idx].seq == seq && s_retx[idx].ssrc == ssrc) {
+            /* ⚠️ 去重: 同一个 seq 在 RTC_RETX_DUP_MS 内只补发一次。
+             * Chrome 的 NACK 是按「抖动缓冲里还缺这个包」发的, 一个包在路上的
+             * 一个 RTT 内会被反复点名。实测 P2P 正常态 cum 只涨 3/s 而 retx
+             * 高达 43/s —— 多出来的 40/s 是「已经在飞」的重复补齐, 它们和主码流
+             * 抢空口又制造新的抖动, 于是 NACK 更多, 形成自持的放大环。
+             * 窗口取 30ms: 短于一个局域网 RTT, 又足以吃掉同一次 NACK 里的
+             * 重复 seq 和紧邻的第二条 NACK。 */
+            if (s_retx[idx].retx_ms != 0 && (now - s_retx[idx].retx_ms) < RTC_RETX_DUP_MS) {
+                s_retx_win_cnt++;
+                g_retx_dup++;
+                xSemaphoreGive(s_retx_mtx);
+                return;
+            }
+            s_retx[idx].retx_ms = now;
             s_retx_win_cnt++;
             copy_len = s_retx[idx].len;
             if (copy_len > (int)sizeof(pkt_copy)) {
@@ -2010,7 +2142,16 @@ static void handle_datagram(rtc_session_t *s, const uint8_t *buf, int len,
                 s->turn_chan = TURN_CHANNEL;
                 ESP_LOGI(TAG, "TURN channel bound 0x%04X", TURN_CHANNEL);
             } else if (mt == RTC_TURN_MSG_PERMISSION_OK) {
-                ESP_LOGI(TAG, "TURN permission ok");
+                /* 整条会话只打一次 INFO（permission 已是既成事实），其余转 LOGD：
+                 * 目标在两条 relay 候选间来回切时每次补授权都会回一帧 PERMISSION_OK，
+                 * INFO 会刷屏。 */
+                if (!s->turn_perm_info_done) {
+                    s->turn_perm_info_done = true;
+                    ESP_LOGI(TAG, "TURN permission ok (%s:%u)",
+                             s->turn_peer_ip, (unsigned)s->turn_peer_port);
+                } else {
+                    ESP_LOGD(TAG, "TURN permission refreshed");
+                }
             } else if (mt == RTC_TURN_MSG_DATA_IND) {
                 g_turn_rx[2]++;
                 /* Data Indication (默认回程): XOR-PEER-ADDRESS + DATA */
@@ -2051,6 +2192,8 @@ static void handle_datagram(rtc_session_t *s, const uint8_t *buf, int len,
                         snprintf(s_turn_nonce_cache, sizeof(s_turn_nonce_cache), "%s", s->turn.nonce);
                         ESP_LOGW(TAG, "TURN stale nonce, retrying with new nonce");
                         s->turn_perm_ms = 0;   /* 触发重新建 permission/channel */
+                        s->turn_perm_n = 0;    /* 旧 nonce 下的授权记录作废 */
+                        s->turn_perm_next = 0;
                     }
                 }
             }
@@ -2218,6 +2361,9 @@ static void session_task(void *arg)
             snprintf(pip, sizeof(pip), "%s", s->turn_peer_ip);
             uint16_t pport = s->turn_peer_port;
             s->turn_perm_ms = 0;
+            s->turn_perm_n = 0;      /* 清缓存 -> 强制真的重发一次(否则命中缓存直接 return) */
+            s->turn_perm_next = 0;
+            s->turn_perm_info_done = true;  /* 刷新不再打 INFO */
             turn_peer_prepare(s, pip, pport);
         }
         /* TURN 分配保活 (Refresh): 见 TURN_REFRESH_MS 注释 */

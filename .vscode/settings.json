@@ -4,10 +4,10 @@
   "idf.openOcdConfigs": [
     "board/esp32p4-builtin.cfg"
   ],
-  "idf.currentSetup": "/Users/a1/dev/espidf/v6.0.2/esp-idf",
+  "idf.currentSetup": "O:\\Env\\ESPIDF\\v6.0.2\\v6.0.2\\esp-idf",
   "idf.customExtraVars": {
     "IDF_TARGET": "esp32p4"
   },
   "idf.flashType": "UART",
-  "idf.port": "COM15"
+  "idf.port": "COM18"
 }

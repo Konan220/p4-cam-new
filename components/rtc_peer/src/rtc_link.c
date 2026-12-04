@@ -23,6 +23,7 @@ extern uint32_t g_retx_old;
 extern uint32_t g_retx_limited;
 extern uint32_t g_retx_nofind;
 extern uint32_t g_retx_backmax;
+extern uint32_t g_retx_dup;
 extern uint32_t g_rtp_pkts_sent;
 
 static rtc_link_publish_fn s_publish;
@@ -515,7 +516,8 @@ void rtc_link_retx_stats(uint32_t *ok, uint32_t *miss, uint32_t *future, uint32_
     }
 }
 
-void rtc_link_retx_stats_alt(uint32_t *limited, uint32_t *nofind, uint32_t *backmax)
+void rtc_link_retx_stats_alt(uint32_t *limited, uint32_t *nofind, uint32_t *backmax,
+                             uint32_t *dup)
 {
     if (limited) {
         *limited = g_retx_limited;
@@ -525,6 +527,9 @@ void rtc_link_retx_stats_alt(uint32_t *limited, uint32_t *nofind, uint32_t *back
     }
     if (backmax) {
         *backmax = g_retx_backmax;
+    }
+    if (dup) {
+        *dup = g_retx_dup;
     }
 }
 

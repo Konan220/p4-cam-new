@@ -49,7 +49,7 @@ void wifi_reconnect_task(void);
 void cpu_stats_start(void);
 
 // ============ 片内温度 (temp_monitor.c) ============
-/* 每 30s 打印 P4 core 温度；C5 无温度 RPC，读不到 C5 片内温度 */
+/* 每 5s 打印 P4 core 温度；C5 无温度 RPC，读不到 C5 片内温度 */
 void temp_monitor_start(void);
 /* 立即读一次 P4 片内温度；min/max 为开机以来统计（任一指针可为 NULL）。
  * 返回 false = 传感器未就绪且无历史读数 */

@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include "esp_log.h"
 #include "esp_random.h"
+#include "esp_timer.h"
 #include "rtc_peer.h"
 #include "rtc_str_util.h"
 #include "rtc_ice_checklist.h"
@@ -24,7 +25,10 @@
  * 实测: 第一轮 iceTx=14/iceRx=0/iceFail=2 -> 40s 后才连通; 第二次会话仅 866ms。
  * 复活后只要通道就绪就能立刻探通，把首次建连也压回 1s 量级。 */
 #define ICE_REVIVE_MS     1200
-
+/* CONTROLLED 侧兜底自选等待: 给对端 USE-CANDIDATE 留 1.5s, 之后自己挑一条已验证的 pair。
+ * 见 rtc_ice_checklist_tick 步骤 4 —— 双方都判自己是 CONTROLLED 时谁都不提名,
+ * selected 会永远 -1, 媒体就会被发到"第一个候选"(未验证)导致大量丢包。 */
+#define ICE_FALLBACK_SELECT_MS 1500
 #define STUN_BIND_REQ     0x0001
 #define STUN_BIND_SUCCESS 0x0101
 #define STUN_BIND_ERROR   0x0111
@@ -178,10 +182,18 @@ int rtc_ice_checklist_start(rtc_ice_checklist_t *cl)
     sort_pairs_by_priority(cl);
     cl->selected = -1;
     cl->started = true;
-    ESP_LOGI(TAG, "checklist start (%d pairs, %s)", cl->n_pairs,
-             cl->controlling ? "CONTROLLING" : "CONTROLLED");
+    cl->started_ms = esp_timer_get_time() / 1000;
+    /* 打印本端/对端 ufrag: 对端校验用的是 local_ufrag, 一旦它和浏览器 answer 里的
+     * ufrag 不一致(比如复用了上一条会话的 ICE 上下文), 浏览器的检查会被我们拒、
+     * 我们的检查也会被浏览器拒 -> 双方都「发了但一个响应都没有」。 */
+    ESP_LOGI(TAG, "checklist start (%d pairs, %s) lu=%s ru=%s",
+             cl->n_pairs, cl->controlling ? "CONTROLLING" : "CONTROLLED",
+             cl->local_ufrag, cl->remote_ufrag);
     return 0;
 }
+
+/* select_pair 定义在文件后面 (tick 的兜底自选也要用), 这里前置声明 */
+static void select_pair(rtc_ice_checklist_t *cl, rtc_ice_pair_t *p, const char *why);
 
 static uint32_t rto_for(int tx_count)
 {
@@ -208,6 +220,22 @@ static int build_check_for(rtc_ice_checklist_t *cl, rtc_ice_pair_t *p, bool use_
         .tid = p->tid,
     };
     return rtc_ice_build_check(buf, cap, &cp, out_len);
+}
+
+static int pair_direct_cost(const rtc_ice_checklist_t *cl, const rtc_ice_pair_t *p)
+{
+    /* 0 = 两端都是 host (同网段直连), 1 = 有一端是 srflx (公网/NAT 打洞),
+     * 2 = 任一端是 relay (数据要绕 TURN 服务器)。 */
+    rtc_cand_type_t rt = p->remote.type;
+    rtc_cand_type_t lt = (p->local_idx >= 0 && p->local_idx < cl->n_local)
+                         ? cl->local[p->local_idx].type : RTC_CAND_RELAY;
+    if (rt == RTC_CAND_RELAY || lt == RTC_CAND_RELAY) {
+        return 2;
+    }
+    if (rt == RTC_CAND_HOST && lt == RTC_CAND_HOST) {
+        return 0;
+    }
+    return 1;
 }
 
 int rtc_ice_checklist_tick(rtc_ice_checklist_t *cl, int64_t now_ms,
@@ -300,14 +328,46 @@ int rtc_ice_checklist_tick(rtc_ice_checklist_t *cl, int64_t now_ms,
             }
         }
     }
+
+    /* 4. 兜底自选 (2026-12-04)
+     * ⚠️ 只对「真的收到过对端响应」的 pair 生效。
+     *   绝不能按「候选类型」去猜一个目标: 实测这样做会挑中浏览器的 srflx 公网地址,
+     *   同局域网下打 NAT 回环根本走不通, 页面直接 -x- 无画面 —— 比不选更糟。
+     *   没有成功 pair 时保持 selected=-1, 让 peer_addr() 维持原有行为。
+     * ⚠️⚠️ 排序必须「先直连、再 rtt」, 不能只比 rtt: 双方同局域网时 relay pair 的
+     *   rtt 是绕公网 TURN 服务器的往返(实测被选中后 jit=151ms/rtt=502ms, 整条流
+     *   30s 内崩到 remb=46k), 而直连 pair 只要成功过一次就始终更优。relay 只在
+     *   没有任何直连成功 pair 时才用。 */
+    if (cl->selected < 0 && cl->started && cl->started_ms != 0 &&
+        now_ms - cl->started_ms >= ICE_FALLBACK_SELECT_MS) {
+        rtc_ice_pair_t *best = NULL;
+        int best_cost = 0;
+        for (int i = 0; i < cl->n_pairs; i++) {
+            rtc_ice_pair_t *p = &cl->pairs[i];
+            if (p->state != RTC_PAIR_SUCCEEDED) {
+                continue;
+            }
+            int cost = pair_direct_cost(cl, p);
+            if (best == NULL || cost < best_cost ||
+                (cost == best_cost && p->rtt_ms < best->rtt_ms)) {
+                best = p;
+                best_cost = cost;
+            }
+        }
+        if (best != NULL) {
+            static const char *why_by_cost[3] = {
+                "fallback(self, direct)", "fallback(self, srflx)", "fallback(self, relay)"
+            };
+            select_pair(cl, best, why_by_cost[best_cost > 2 ? 2 : best_cost]);
+        }
+    }
     return 0;
 }
 
 static rtc_ice_pair_t *find_pair_by_addr(rtc_ice_checklist_t *cl,
                                          const char *ip, uint16_t port)
 {
-    for (int i = 0; i < cl->n_pairs; i++) {
-        if (cl->pairs[i].remote.port == port && strcmp(cl->pairs[i].remote.ip, ip) == 0) {
+    for (int i = 0; i < cl->n_pairs; i++) {        if (cl->pairs[i].remote.port == port && strcmp(cl->pairs[i].remote.ip, ip) == 0) {
             return &cl->pairs[i];
         }
     }
@@ -362,8 +422,15 @@ int rtc_ice_checklist_on_stun(rtc_ice_checklist_t *cl, const uint8_t *buf, int l
         uint16_t milen = 0;
         if (rtc_stun_find_attr(buf, len, ATTR_MI, &mi, &milen) == 0) {
             if (rtc_ice_verify_integrity(buf, len, cl->remote_pwd) != 0) {
-                ESP_LOGD(TAG, "drop response: MESSAGE-INTEGRITY mismatch from %s:%u",
-                         from_ip, from_port);
+                /* ⚠️ 限流 WARN(不能是 LOGD, 会被 LOG_MAXIMUM_LEVEL=3 编译掉):
+                 * 响应收到但完整性校验失败 = remote_pwd 与浏览器用的不一致,
+                 * 表现为「sent 一直涨, recv=0, sel=-1」但媒体还能单向流动。 */
+                static uint32_t s_r;
+                if (s_r < 3 || (s_r % 50) == 0) {
+                    ESP_LOGW(TAG, "drop response: MESSAGE-INTEGRITY mismatch (x%u) from %s:%u pwd=%s",
+                             (unsigned)(s_r + 1), from_ip, from_port, cl->remote_pwd);
+                }
+                s_r++;
                 return -2;
             }
         }
@@ -372,7 +439,12 @@ int rtc_ice_checklist_on_stun(rtc_ice_checklist_t *cl, const uint8_t *buf, int l
             p = find_pair_by_addr(cl, from_ip, from_port);
         }
         if (p == NULL) {
-            ESP_LOGD(TAG, "unmatched response from %s:%u", from_ip, from_port);
+            static uint32_t s_u;
+            if (s_u < 3 || (s_u % 50) == 0) {
+                ESP_LOGW(TAG, "unmatched response (x%u) from %s:%u", (unsigned)(s_u + 1),
+                         from_ip, from_port);
+            }
+            s_u++;
             return -3;
         }
         cl->checks_recv++;
@@ -399,11 +471,24 @@ int rtc_ice_checklist_on_stun(rtc_ice_checklist_t *cl, const uint8_t *buf, int l
         char expect[140];
         snprintf(expect, sizeof(expect), "%s:%s", cl->local_ufrag, cl->remote_ufrag);
         if (user[0] && strcmp(user, expect) != 0) {
-            ESP_LOGD(TAG, "username mismatch: got '%s' expect '%s'", user, expect);
+            /* ⚠️ 限流 WARN, 不能降成 LOGD: LOG_MAXIMUM_LEVEL=3 会把 LOGD 整体编译掉,
+             * 这条一旦不可见, 「checklist 起来了但一个 pair OK 都没有」就完全没法定位
+             * (2026-12-04 实测踩过)。前 3 次 + 之后每 50 次打一条。 */
+            static uint32_t s_n;
+            if (s_n < 3 || (s_n % 50) == 0) {
+                ESP_LOGW(TAG, "username mismatch (x%u): got '%s' expect '%s'",
+                         (unsigned)(s_n + 1), user, expect);
+            }
+            s_n++;
             return -4;
         }
         if (rtc_ice_verify_integrity(buf, len, cl->local_pwd) != 0) {
-            ESP_LOGD(TAG, "drop request: bad MESSAGE-INTEGRITY from %s:%u", from_ip, from_port);
+            static uint32_t s_m;
+            if (s_m < 3 || (s_m % 50) == 0) {
+                ESP_LOGW(TAG, "bad MESSAGE-INTEGRITY (x%u) from %s:%u",
+                         (unsigned)(s_m + 1), from_ip, from_port);
+            }
+            s_m++;
             return -5;
         }
 

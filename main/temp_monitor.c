@@ -1,6 +1,6 @@
 /**
  * @file temp_monitor.c
- * @brief P4 片内温度采集（每 30s 打印 + 供 DEBUG 查询，2026-10-26）
+ * @brief P4 片内温度采集（每 5s 打印 + 供 DEBUG 查询）
  *
  * 目的: 观察整机热状态（1080p H.264 编码 + WiFi 长跑），排查过热导致的降频/掉帧。
  *
@@ -23,7 +23,7 @@
 #include "esp_log.h"
 
 #define TAG                  "TEMP"
-#define TEMP_PERIOD_MS       30000 /* 与 cpu_stats 同节拍 */
+#define TEMP_PERIOD_MS       5000  /* 2026-12-04: 30s -> 5s。一行约 26B，UART 占用 <0.1% */
 #define TEMP_REPORT_DELAY_MS 10000 /* 等系统起来（编码/WiFi 跑起来后温度才有意义） */
 
 static temperature_sensor_handle_t s_tsens = NULL;

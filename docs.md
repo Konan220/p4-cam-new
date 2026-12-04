@@ -126,7 +126,7 @@ ESP_P4_CAT/
 │   ├── msg_handler.c          # 业务消息解析（analysis_mqtt_data）+ BLE/UART
 │   ├── debug_api.c            # MQTT DEBUG 查询（响应发到 DEBUG/{device_id}）
 │   ├── cpu_stats.c            # 每 30s 打印任务 CPU 占比（双核绑核验证）
-│   └── temp_monitor.c         # 每 30s 打印 P4 片内温度（C5 无温度 RPC，见 §23）
+│   └── temp_monitor.c         # 每 5s 打印 P4 片内温度（C5 无温度 RPC，见 §23）
 ├── components/
 │   ├── camera_capture/        # ★ 抓拍组件（帧钩子 → JPEG → MQTT 回传/上报; 观看中丢弃请求）
 │   ├── webrtc_app/            # ★ WebRTC 业务层
@@ -1058,7 +1058,7 @@ C5 侧细节（本轮核对）：
 - `temperature_sensor_install(TEMPERATURE_SENSOR_CONFIG_DEFAULT(-10, 80))` + `enable`：
   `[-10, 80]` 只决定**精度档**（±1℃），可测范围由硬件自动换档覆盖 -40~125℃，
   故过温时不会读失败；
-- 独立任务 `temp_monitor`（3072B 栈，优先级 2）：启动 10s 后开始，每 30s 一行日志。
+- 独立任务 `temp_monitor`（3072B 栈，优先级 2）：启动 10s 后开始，每 5s 一行日志（2026-12-04 从 30s 调到 5s，一行约 26B，UART 占用 <0.1%）。
 
 ### 23.3 验证锚点
 
@@ -2268,3 +2268,392 @@ ABR 的 REMB 分支只做「上限」，**永远抬不上去**。
 #### 交付固件
 `build/P4Cam_Pet_factory_merged.bin` — 2,406,112 B
 `sha256 1EF63E30A746685358CB4529552D709CCD9A3703CDD1D1A55791687816DB549E`
+---
+
+### 29.22 2026-12-04 码率封顶退回 2M（3M 的代价：发热 + 长跑卡死）
+
+#### 现象
+3M 档（ABR 会爬到 3.0~3.4M）连续播放后：整机温度明显上升，**连续播放约 20 分钟后卡死**。
+
+#### 3M 的实际代价（§29.21 的实测数据）
+| 指标 | 2M 档 | 3M 档 |
+|---|---|---|
+| `pc_send` 单核 | 14% | **21~29%** |
+| `busy1` | 20~21% | **38%** |
+| 包率 | 203/s | **297/s** |
+| 单帧尖峰 | 25 KB | **68~128 KB** |
+| SRTP 每包 | 471 µs | 471 µs（不变，但包数 +46%） |
+
+发热来源是这三条叠加：
+1. **SRTP 是纯软件 AES-ICM + HMAC-SHA1**（esp_libsrtp，没用 P4 硬件 AES/SHA）。
+   每多 1 Mbps ≈ 每包 471 µs × 频增包数，**光加密就多烧 2~3% 一个核**。
+2. **WiFi/SDIO 占空比**：码率 +50% → 2.4G 空口发送时间 +50%，射频和 C5 侧都更热。
+3. **编码器码控超发**：`HD_MIN_QP=32` 时码控花不掉 3M 的预算，攒成 68~128KB 的突发帧，
+   突发期间 DDR 带宽和发送队列同时冲高。
+
+#### 改动（`webrtc_app.c` + `esp_webrtc.c`）
+- `LAN_BITRATE` / `VIDEO_BITRATE`：3M → **2M**
+- `RELAY_BITRATE`：保持 1.25M
+- `ABR_PATH_MAX_P2P`：3072k → **2048k（封顶）**
+- `ABR_PATH_MAX_RELAY`：2048k → **1280k**
+- `abr_floor()` 的地板改成按**静态档位**算（原来按动态 upper 算）：
+  upper 会被 REMB 瞬时下探带着走，一次抖动就能把码率压到 600k（画面直接糊）；
+  按档位算则 2M 档地板固定 1.5M，与 2026-10 验证过的老行为一致。
+
+智能动态码率**保留**：链路好时爬到 2M 封顶，链路差时自动降到 1.5M 地板之间。
+
+#### 验证
+烧写后实测 `VID 30s: ... rc_budget=2048k` —— 编码器预算已锁 2M；
+`TEMP: P4 core=39.5C` 稳定（5s 节拍），`int_free=85KB`。
+
+#### 若 20 分钟卡死仍复现，按这个顺序看日志
+1. `MEM 30s: int_free=` —— 内部 RAM 只剩 60~90KB，缓慢下滑=泄漏，会先炸 socket/队列
+2. `H264D: [stats] qfull/poolfull` —— 编码侧排队溢出
+3. `RX 30s: fl=?% nack=+?` —— 空口开始丢包
+4. `TEMP:` 是否持续单向上升（>70°C 才需要担心降频）
+5. `reset reason:`（`main.c` 开机第一行）—— 区分是重启还是纯卡流
+---
+
+### 29.23 2026-12-04 「播放就卡死」根因：ICE 双方都没提名，媒体发往未验证地址
+
+#### 现象
+连接后能出首帧（0.8~4s），随后画面定格、丢包/NACK 持续上涨，页面自己的 6s 看门狗反复 rejoin。
+
+#### 诊断盲点（先修这个才有后面）
+之前 §29.19 把逐包日志降成 `ESP_LOGD`，但 `CONFIG_LOG_MAXIMUM_LEVEL=3` 会**把 LOGD 整体编译掉**
+——包括 ICE 的**拒绝原因**：
+- `username mismatch`
+- `drop response: MESSAGE-INTEGRITY mismatch`
+- `unmatched response`
+
+结果「checklist 起来了却一个 pair OK 都没有」在现场完全无法定位。已把它们恢复成
+**限流 WARN**（前 3 次 + 之后每 50 次），并新增 30s 台账：
+
+```
+ICE 30s: sent=%u recv=%u fail=%u pairs=%u sel=%d rtt=%ums
+```
+
+#### 实测证据（修复前）
+```
+checklist start (4 pairs, CONTROLLING) lu=pwhg5rq3 ru=XFrQ
+ICE 30s: sent=16  recv=0  fail=0  pairs=4 sel=-1 rtt=0ms
+ICE 30s: sent=87  recv=0  fail=11 pairs=4 sel=-1 rtt=0ms
+ICE 30s: sent=160 recv=0  fail=20 pairs=4 sel=-1 rtt=0ms
+```
+以及另一台机器上（双向都能收到响应，但同样 `sel=-1`）：
+```
+checklist start (6 pairs, CONTROLLED) lu=5hubhae3 ru=PcG6
+pair OK 192.168.31.239:61257 rtt=50ms
+pair OK 118.195.165.43:39136 rtt=109ms
+ICE 30s: sent=42 recv=4 fail=4 pairs=6 sel=-1 rtt=0ms
+```
+
+#### 根因
+`rtc_session` 按 answer 里有没有 `ICE-CONTROLLING` 决定角色；实测出现**双方都判定自己是
+CONTROLLED**（我们不会提名，浏览器也不发 USE-CANDIDATE）。后果：
+
+- `selected` 永远 `-1` → `rtc_ice_checklist_done()` 恒 false
+- 媒体仍照常发送，`peer_addr()` 退化成「第一个候选」——**一个从未验证过的地址**
+- 包发到那个地址 → 大量丢包/NACK → 浏览器抖动缓冲爆掉 → 定格
+- 而设备侧 `VID 30s` 仍是 `ok=750 (25.0fps) skip=0`，看起来「一切正常」，极具误导
+
+对照组：`CONTROLLED` 且浏览器正常提名的会话有 `pair OK` + `selected pair`，播放稳定 ——
+说明链路本身没问题，缺的只是「谁点头」。
+
+#### 修复（`rtc_ice_checklist.c`）
+新增 **CONTROLLED 侧兜底自选**：`checklist_start` 记录 `started_ms`，`tick` 里若
+`!controlling && selected < 0 && now - started_ms >= ICE_FALLBACK_SELECT_MS(1500ms)`，
+就在所有 `RTC_PAIR_SUCCEEDED`（真的收到过对端响应）的 pair 里选 **rtt 最小**的一条。
+
+- 只是把「发往未验证地址」换成「发往已验证地址」，语义上只会更好
+- 对端后续真发 `USE-CANDIDATE` 时，原逻辑仍会 `select_pair()` 覆盖这次选择
+- 顺带把 `select_pair` 的前置声明补上（tick 在它定义之前）
+
+#### 修复后实测
+```
+checklist start (6 pairs, CONTROLLED) lu=tltfjuzr ru=4eqP
+pair OK 192.168.31.239:50311 rtt=11ms
+selected pair 1: ... via 192.168.31.239:50311 (rtt 11ms, fallback(self, peer never nominated))
+ICE 30s: sent=9 recv=4 fail=0 pairs=6 sel=1 rtt=11ms
+VID 30s: get=750 ok=750 (25.0fps) block=0 fail=0 skip=0
+ABR 30s: cur=2013k upper=2048k tier=2048k remb=2447k floor=1536k
+CPU_STATS: busy1=27% pc_send=13%
+TEMP: P4 core=42.5~43.5C
+```
+浏览器侧 `video.currentTime` 20.01s 墙钟内前进 **19.64s**（98%），播放连续。
+
+#### 同时顺带确认的两件事
+1. `path=LAN link_target=2097152` —— 选中 LAN 直连 pair 后档位判定也正确了
+   （之前 `selected=-1` 时错误报 `path=RELAY`）。
+2. `RX 30s` 里残留的 `nack=+492 / retx miss=1015 (nf=1015)` 是选择切换瞬间丢掉的历史包，
+   超出重传缓存窗口（nf = not found），靠 IDR 恢复；稳定后 `fl=0.00%`。
+---
+
+### 29.24 2026-12-04 「疯狂丢包」根因：中继会话被误判为 P2P，按 2M/900µs 猛灌
+
+#### 现象
+浏览器侧 `fps 9 / 丢包 1267 / nack 1677 / rtt 62ms`（rtt 62ms 说明走的是 TURN 中继）。
+
+#### 设备侧日志（修复前，P2P 场景）
+```
+RX 30s: rr=604 fl=0.00% cum=287 jit=8ms nack=+492
+        retx=+3035/+1015 (miss1015 ... nf+1015)
+```
+- 30s 内**重传 3035 个包**（约 101/s），媒体本身才 ~180/s —— 重传把空口占用抬了 50%+
+- 其中 **1015 个重传请求在缓存里找不到**（`nf`），这些包永远补不回来 → 浏览器整帧丢
+
+#### 根因
+`rtc_session_is_relay()` 返回的是 `last_send_relay` —— 一个**逐包刷新**的
+「最近一次发送路径」标志（`send_raw_to()` 里按目标地址翻牌）。ICE 检查包/回包/重传
+都会让目标地址变化，于是**真正的 relay 会话也会被误判成 P2P**：
+
+| 判定 | 码率档 | pacing |
+|---|---|---|
+| 误判 P2P（实际 relay） | 2 Mbps | 900 µs/包 |
+| 正确 relay | 1.25 Mbps | 2900 µs/包 |
+
+等于把 2 Mbps 硬灌进 TURN 出口 → 排队 → 丢包 → NACK 风暴 → 重传再加剧拥塞。
+
+#### 修复（`rtc_session.c`）
+判据改成「**选中 pair 的候选类型**」—— pair 的 `remote.type` / `local.type` 在建连时
+就确定，选中后不会变，是唯一稳定的真值：
+
+```c
+const rtc_ice_pair_t *p = rtc_ice_checklist_selected(&s->ice);
+if (p) {
+    if (p->remote.type == RTC_CAND_RELAY) return 1;
+    if (p->local[p->local_idx].type == RTC_CAND_RELAY) return 1;
+    return 0;
+}
+return s->last_send_relay;   /* 还没选出路径时才退回逐包标志 */
+```
+
+这一处同时修好了三处调用方的判定：码率分档、帧内 pacing（900 vs 2900µs）、
+重传限速（400/s vs 50/s）。
+
+#### 修复后实测（中继模式）
+```
+[RTC] link up remote=118.195.165.43:39789 path=RELAY(TURN) link_target=1310720   ← 档位正确
+VID 30s: get=749 ok=749 (25.0fps) skip=0  size=6546B/f  rc_budget=1280k
+ABR 30s: cur=1280k upper=1280k tier=1280k path=RELAY                            ← 路径正确
+RX 30s: rr=346 fl=0.00% cum=1 jit=26ms nack=+71 retx=+271/+33 (nf+0)            ← 丢包几乎归零
+CPU_STATS: pc_send=30% busy1=36%                                                ← pacing 2900µs 生效
+```
+对比修复前：`cum=287 → 1`、`nack +492 → +71`、`retx miss 1015 → 33`、`nf 1015 → 0`。
+
+#### 中继模式仍存在的两个问题（下一步）
+1. **ICE 在中继下 `sel=-1`**（`ICE 30s: sent=73 recv=0 fail=10 pairs=2`）：我们的
+   Binding Request 经 TURN 转发后拿不到响应。媒体实际是走 `peer_addr()` 的
+   第一个候选（碰巧是对的），所以能播但没走"已验证路径"。需要单独查 TURN 侧的
+   STUN 转发/回程（`Data Indication` 里内层包的处理）。
+2. **中继下单帧发送 168ms**：`sndmax=168273us/78686B` —— 一个 78KB 的大帧在
+   2900µs/包的 pacing 下要发 51 个包 ≈ 148ms，期间不出别的帧 → 浏览器抖动缓冲饿死
+   （表现为 `fps 5`、`rtt 341ms`）。杠杆有两个：
+   - relay 档把 `HD_MIN_QP` 从 32 提高（压平突发帧，代价是细节变少）
+   - 大帧在 relay 上改用更短的 pacing（风险是更易丢，需要 A/B）
+   两条都需要单独实测，不能凭感觉改。
+---
+
+### 29.25 2026-12-04 P2P 稳定化三连修：兜底选路只挑 relay / ABR 地板被 upper 抹掉 / last_from 走公网回环
+
+用户要求「求稳定，一定要稳定」，并明确「P2P 丢包严重、中继基本没问题」。
+先把「丢包」这件事量到可判定的程度，再动手。
+
+#### 第一步：用浏览器 `getStats()` 拿真值（不要只看设备侧日志）
+
+页面里 `window.pc` 已暴露（`web/index.html`），按秒取 delta 才看得清：
+
+| 指标 | 修复前（P2P） | 说明 |
+| --- | --- | --- |
+| `packetsReceived` / `packetsLost` | 108/s、1.3~4.1% | 空口确实在丢，但不至于毁流 |
+| `framesReceived` | **13~14 fps**（设备编码 25fps） | 真正的问题：帧到不齐 |
+| `totalFreezesDuration` | **43.7s / 52.8s（83%）** | 用户感知就是「卡死」 |
+| `candidate-pair.nominated` | **false** | Chrome 也没提名 → 双方 ICE 都停在 checking |
+| `availableIncomingBitrate` | 1.16M | REMB 被压在 1M 附近 |
+
+设备侧同时加了两个盲区计数器（`RX 30s` 的 `sd=` / `te=`）：
+`sd` = `sendto()` 最终失败（ENOBUFS/EAGAIN/EIO，esp_hosted 会吞掉上游错误），
+`te` = 其它 errno。修复前实测 `sd=+0 te=+0` —— **本机发送路径是干净的**，
+排除了「我们自己丢包」这条分支，才有后面三个结论。
+
+#### 根因 1：兜底自选只按 rtt 排序，会挑中 relay pair
+
+`rtc_ice_checklist_tick()` 步骤 4 的兜底自选原来只比 `rtt_ms`。
+双方同局域网时 relay pair 的 rtt 是**绕公网 TURN 服务器**的往返（实测被选中后
+`jit=151ms rtt=502ms`），但只要它恰好比直连 pair 的 rtt 小就会被选中，
+整条流 30s 内崩到 `remb=46k`。
+
+修复：给每个成功 pair 算一个「直连代价」，`0 = host↔host`、`1 = 有一端 srflx`、
+`2 = 任一端 relay`，先比代价再比 rtt：
+
+```c
+int cost = pair_direct_cost(cl, p);   /* 0 直连 / 1 srflx / 2 relay */
+if (best == NULL || cost < best_cost ||
+    (cost == best_cost && p->rtt_ms < best->rtt_ms)) { best = p; best_cost = cost; }
+```
+
+仍然**只对真的收到过响应的 pair 生效**（`RTC_PAIR_SUCCEEDED`）——
+29.23 那次「按候选类型猜目标」挑中浏览器 srflx 公网地址、页面 `-x-` 的教训不能再犯。
+
+#### 根因 2：ABR 地板被 `upper` 反手抹掉，REMB 崩了就一路掉到 600k
+
+`abr_step()` 原来的收口顺序是「先夹地板、再用 upper 收口」：
+
+```c
+if (next < s_ab_cur && next < floor) next = floor;
+if (next > upper)                     next = upper;   /* ← upper<floor 时把地板整个抹掉 */
+```
+
+实测证据：`ABR 30s: cur=973k upper=973k tier=2048k floor=1536k` —— 地板明明写着
+1536k，`cur` 却是 973k；REMB 崩到 46k 时控制环继续每 10s ×3/4，最后撞到
+`ABR_MIN_BITRATE` 600k。REMB 在这个区间不是带宽估计，而是丢包估计崩了，
+跟它走毫无意义。
+
+修复：给 upper 一个地板下限再收口。
+
+```c
+uint32_t cap = (upper < floor) ? floor : upper;
+if (next < s_ab_cur && next < floor) next = floor;
+if (next > cap) next = cap;
+```
+
+地板仍然**只挡下降、不主动抬升**（relay 档起手 1.25M 不会被顶到 1.5M）。
+
+#### 根因 3：ICE 没选路时 `peer_addr()` 用 `last_from`，可能是公网地址
+
+`sel=-1` 时媒体目标退化成「最近一次收到对端报文的源地址」。如果对端是从它的
+srflx 候选发来的，我们就把 1080p/2M 灌到自己的公网映射上走 NAT 回环 ——
+同局域网下这条路径实测丢包暴涨、RTT 500ms。
+
+修复：`last_from` 不在本网段、而对端存在一条**落在本网段的 host 候选**时，直接用
+那条 host 候选（那就是浏览器同一个 UDP socket 的局域网地址，不存在回环）。
+对端真的在公网时它的 host 候选是自己内网地址、网段对不上，行为完全不变。
+
+```c
+if (same_subnet24(lf, s->local_ip)) { *out = s->last_from; return 0; }
+for (...) if (q->remote.type == RTC_CAND_HOST && same_subnet24(q->remote.ip, s->local_ip)) { ... }
+*out = s->last_from;
+```
+
+#### 修复后实测（P2P，连续跑 265s）
+
+浏览器侧（`getStats()` 逐秒采样 60s）：
+
+| 指标 | 修复前 | 修复后 |
+| --- | --- | --- |
+| `framesReceived` | 13~14 fps | **25 fps，逐秒 25/25/25/24/26…** |
+| `packetsLost` delta | 22~67 / 15s | **0 / s**（偶发单次 3~5 包） |
+| `nackCount` delta | 71~117 / 15s | **0 / s** |
+| `pliCount` delta | 1~2 / 15s | 0 / s |
+| `video.currentTime` | 2 个 15s 窗口只前进 14.8s | 与墙钟 1:1（265s → 265.0s） |
+| `丢包` 页面累计 | 1371~1620 且持续增长 | **721 后归零，不再增长** |
+
+设备侧（同一次会话）：
+
+```
+ICE 30s: sent=8 recv=4 fail=0 pairs=6 sel=1 rtt=55ms        ← sel 稳定为 1，不再是 -1
+ABR 30s: cur=2048k upper=2048k remb=2926k floor=1536k wins=0
+RX 30s: rr=300 fl=0.00% cum=4 jit=5ms nack=+36 retx=+28/+8 (nf+8)
+...
+ABR 30s: cur=1536k upper=1056k remb=1148k floor=1536k       ← 地板真的挡住了（upper<floor）
+RX 30s: rr=1711 fl=0.00% cum=721 jit=5ms nack=+0 retx=+0/+0  ← 后面 90s 完全干净
+MEM/温度: 42.5~43.5C 稳定
+```
+
+`cur=1536k > upper=1056k` 这一行正是根因 2 的验证：修复前同样的 REMB 会把码率
+压到 1M 以下，修复后停在地板上，画面不再糊成幻灯片。
+
+#### 仍未解决（下一轮，不要混进来）
+1. **`sndmax=41063us/60480B`**：单帧峰值仍有 60KB（GOP 90 的 IDR），
+   按 900µs/包要 43 包 ≈ 41ms > 40ms 帧预算，会挤掉一帧。
+   可选项：加大 GOP / 大帧用更短 pacing / 让编码器压 I 帧 —— 都要 A/B。
+2. **一次 ~600 包的突发丢包**（`cum 40 → 719`，`back2215`、`miss2614`）：
+   约 13s 之后浏览器还在 NACK 早已滑出缓存窗口的 seq。已确认能自愈
+   （下一个窗口 `nack=+12` → `+2` → `+0`），但重传这些无望的旧 seq 纯属浪费。
+3. **ICE 稳态只有 `sent=8 recv=4`**：checklist 起来后基本不再探，靠兜底自选 +
+   `last_from` 维持。路径 failover 能力仍然缺失。
+#### 补充（同日实测）：`gapmax ≈ 100ms / 30s` 是设备自己制造的
+
+修复后 `VID 30s` 每一条都出现 `gapmax=92~111ms`，而 `ok=750 (25.0fps)`、`sndmax=12~18ms`
+都正常 —— 说明不是丢帧、也不是单帧发得慢，而是**每 30s 有一段约 100ms 完全不出帧**，
+随后连着补发。空洞后的补发顺序打乱，浏览器侧就表现为「某几秒 0fps」。
+
+最可疑的是 30s 统计本身：`VID/ABR/RX/ICE/MEM` 五行约 660B，115200 8N1 下是 **~57ms 的
+阻塞写**，而这条打印路径就跑在媒体发送任务里（`mem` 行还要查四次 heap）。
+
+试过把 `CONFIG_ESP_CONSOLE_UART_BAUDRATE` 改 921600：`idf.py` 重新 configure 时把它
+**改回 115200**（该符号在本 IDF 下不是普通可赋值项）。这条先不硬来，留给下一轮
+（可选方案：把 30s 统计挪到独立任务打印，或把 MEM 台账降到 120s 一次）。
+
+#### ⚠️ 操作陷阱：不要绕过 `idf.py` 直接跑 `ninja`
+
+本轮为了快，直接 `ninja -C build` 并只设 `IDF_PATH` + 工具链 PATH。后果：
+CMake 的 Kconfig 阶段缺少 `ESP_IDF_VERSION` / `IDF_PYTHON_ENV_PATH` / `ESP_ROM_ELF_DIR`，
+`esp_hosted` / `esp_wifi_remote` 的注入式 Kconfig 没被求值，**`sdkconfig` 被重写成
+ESP32-H2 + SPI 的默认值**（`CONFIG_ESP_HOSTED_CP_TARGET_ESP32H2=y`、
+`CONFIG_ESP_SPI_HOST_INTERFACE=y`，同时丢掉全部 `CONFIG_WIFI_RMT_*` 与
+`CONFIG_ESP_WIFI_*`），随后 `wifi.c` 编译报 `CONFIG_WIFI_RMT_STATIC_RX_BUFFER_NUM undeclared`。
+`build/config/sdkconfig.h` 还是旧的，所以能继续编过——**这种半污染状态最危险**。
+
+恢复办法：`git checkout -- sdkconfig sdkconfig.defaults`，然后**用 VS Code 的 ESP-IDF
+扩展（`espIdfCommands`）或 `idf.py` 构建**，不要手搭环境跑 ninja。
+---
+
+### 29.26 2026-12-04 P2P 码率降到与中继同档（1.25M）：原因是设备那一段永远走 2.4G
+
+用户问「是不是升温导致的」，用 240s 全程不碰串口的对照采样回答：**不是**。
+
+| 时刻 | 温度 | 每 5s 丢包 | 实测 fps |
+| --- | --- | --- | --- |
+| 40s | 42.5~43.5 | 10 | 20.2 |
+| **160s** | **43.5** | **268** | **0.0** |
+| **170s** | **44.5** | **300** | **2.4** |
+| **180s** | **44.5** | **264** | **0.0** |
+| 195~200s | 44.5 | 0 | **25.0~25.2** |
+| 230~240s | 43.5~44.5 | 0 | **25.0** |
+
+- 温度上限：P4 结温 ~105°C，45°C 不做任何降频；4 分钟只爬了 2°C。
+- **零相关，甚至反向**：最差的一段发生在 44.5°C，同一温度下又是满 25fps。
+- 算力也不是瓶颈：`CPU_STATS: busy0=1% busy1=3%`、`IDLE0=99% IDLE1=97%`，
+  设备侧 `VID 30s: ok=750 (25.0fps)` 全程满帧、`sd=+0`。
+
+真正的开关是**突发丢包**：`丢包=0` 的 5s 窗口全是 25fps；一旦 5s 内丢 100~300 包，
+帧率立刻塌到 0~6，然后自愈。
+
+#### 突发丢包的来源（串口启动日志）
+
+```
+I WIFI: 已连接 AP: ch=11 RSSI=-37 (2.4G)
+I WIFI: PS: set=0 get=0 mode=0 (NONE ok)                       ← 省电已关，不是这个
+I WIFI: PHY: proto=262 rate=262 mode=4 (从机固件不支持(需 C5 slave 3.x))
+```
+
+PC 在 5G、设备在 **2.4G ch11** —— 所谓「P2P 局域网直连」里设备那一段永远走 2.4G，
+而 ch11 是国内住宅最拥塞的信道，周期性 0.5~1.5s 的空口中断（100~300 包）属于常态。
+这也解释了「中继不卡、P2P 卡」的观感：中继档只有 1.25M 且有服务器侧缓冲抹平突发。
+
+#### 改动
+
+按用户要求把 P2P 降到与中继同画质（1280k），分辨率仍 1920x1080：
+
+| 位置 | 原值 | 新值 |
+| --- | --- | --- |
+| `webrtc_app.c` `LAN_BITRATE` / `VIDEO_BITRATE` | 2M | **1280k** |
+| `esp_webrtc.c` `ABR_PATH_MAX_P2P` | 2048k | **1280k** |
+| `esp_webrtc.c` `ABR_RELAY_TIER_MAX` | 1536k | 1280k |
+| `h264_direct.c` `HD_BITRATE`（建连起手值） | 2048k | **1280k** |
+
+`relay_now` 的兜底判据同时从 `app <= ABR_RELAY_TIER_MAX` 改成
+`app < ABR_PATH_MAX_P2P`：两档码率相同后，前者会让 P2P 会话在拿不到快照时
+被误标成 `path=RELAY`（日志误导）；后者只在「app 主动要得比 P2P 上限更低」
+时才认为是中继档。
+
+同理 ABR 地板也随之从 1.5M（2M×3/4）变成 **960k**（1.25M×3/4），
+不再需要把码率钉在 1.5M 上。
+
+#### 仍然建议（比继续改固件有效）
+
+1. **把设备切到 5G 频段**：C5 是双频的（§29.17 已修好双频扫描），用 BLE 配网重连到
+   路由器的 5G SSID；若 `Xiaomi` 是 2.4/5G 同名 SSID，请在路由器上开 band steering。
+2. 处理 `从机固件不支持(需 C5 slave 3.x)` —— 当前 slave 2.12.6 让 host 无法指定
+   PHY/速率，升级到 3.x 后还能进一步压 2.4G 空口占用。

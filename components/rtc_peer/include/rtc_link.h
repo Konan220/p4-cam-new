@@ -60,7 +60,8 @@ void rtc_link_retx_stats(uint32_t *ok, uint32_t *miss, uint32_t *future, uint32_
 /** miss 的成因拆分: limited=被重传令牌桶挡掉, nofind=重传缓存里确实没有,
  *  backmax=nofind 时"落后最后入队 seq 多少个包"的累计最大值。backmax 远小于
  *  缓存槽数 => 不是缓存太浅, 而是那些 seq 从未被存过 (或 ssrc 对不上)。 */
-void rtc_link_retx_stats_alt(uint32_t *limited, uint32_t *nofind, uint32_t *backmax);
+void rtc_link_retx_stats_alt(uint32_t *limited, uint32_t *nofind, uint32_t *backmax,
+                             uint32_t *dup);
 /** 设备实际发出的帧数/RTP 包数 (不含重传), 用于和浏览器侧对账。 */
 void rtc_link_tx_counters(uint32_t *frames, uint32_t *pkts);
 

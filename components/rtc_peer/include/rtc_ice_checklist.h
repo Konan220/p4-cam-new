@@ -69,6 +69,7 @@ typedef struct {
      * -> 后补的 relay 候选（trickle / SDP 内嵌晚到）永远不会被检查,
      * 实测表现为中继模式停在 checking、浏览器一直黑屏。 */
     bool             started;
+    int64_t          started_ms;    /* checklist start 时刻: CONTROLLED 兜底自选的计时基准 */
 
     /* 统计 */
     uint32_t         checks_sent;
