@@ -11,6 +11,9 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "srtp.h"
+#include "err.h"
+#include "auth.h"
+#include "cipher_types.h"
 #include "rtc_srtp.h"
 
 #define TAG "RTC_SRTP"
@@ -42,6 +45,18 @@ static int srtp_global_init(void)
         ESP_LOGE(TAG, "srtp_init failed: %d", (int)st);
         return -1;
     }
+
+    /* 一次性算法自检：esp_libsrtp 的 AES-ICM / HMAC-SHA1 是否真的按规范工作。
+     * 2026-12-09 起默认后端已换成 P4 硬件 AES/SHA（见 tools/srtp_hw_patch），
+     * 自检用 libsrtp 内置测试向量，避免"能连上但画面花屏"这类静默错误。 */
+    srtp_err_status_t ct = srtp_cipher_type_self_test(&srtp_aes_icm_128);
+    srtp_err_status_t at = srtp_auth_type_self_test(&srtp_hmac);
+    if (ct != srtp_err_status_ok || at != srtp_err_status_ok) {
+        ESP_LOGE(TAG, "SRTP 算法自检失败: aes_icm_128=%d hmac=%d", (int)ct, (int)at);
+        return -1;
+    }
+    ESP_LOGI(TAG, "SRTP 算法自检通过 (aes_icm_128=%d hmac=%d)", (int)ct, (int)at);
+
     s_srtp_inited = 1;
     return 0;
 }

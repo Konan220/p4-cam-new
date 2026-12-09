@@ -2657,3 +2657,146 @@ PC 在 5G、设备在 **2.4G ch11** —— 所谓「P2P 局域网直连」里设
    路由器的 5G SSID；若 `Xiaomi` 是 2.4/5G 同名 SSID，请在路由器上开 band steering。
 2. 处理 `从机固件不支持(需 C5 slave 3.x)` —— 当前 slave 2.12.6 让 host 无法指定
    PHY/速率，升级到 3.x 后还能进一步压 2.4G 空口占用。
+
+### 29.27 2026-12-09 SRTP 数据面改走 P4 硬件 AES/SHA（降 pc_send 发热，待实测）
+
+#### 背景
+
+`TX 30s ... srtp=471µs/包`（§29.20/§29.22）：`esp_libsrtp` 编译的是 Cisco 纯软件
+AES-ICM + HMAC-SHA1，每个 RTP/RTCP 包都在 core0 上算，码率越高 `pc_send` 越贵
+（2M→14%，3M→21~29%），是长跑发热与 3M 卡死的成本之一。
+
+P4 的硬件 AES/SHA 一直开着（`CONFIG_MBEDTLS_HARDWARE_AES/SHA=y`），但 libsrtp 没用；
+上游自带的 `aes_icm_mbedtls.c` / `hmac_mbedtls.c` 依赖 `mbedtls/aes.h`、`mbedtls/md.h`，
+而 IDF v6.0.2（mbedTLS 4.1）已移除这些 legacy 头，不能直接启用。
+
+#### 改动
+
+- 新增 `tools/srtp_hw_patch/aes_icm_hw.c`：AES-ICM 改用 `esp_aes_crypt_ctr`
+  （≤512B 寄存器模式，>512B AES-DMA），counter/stream_block 语义与软件版一致；
+- 新增 `tools/srtp_hw_patch/hmac_hw.c`：HMAC-SHA1 改用 PSA
+  （`psa_hash_*` + `PSA_ALG_SHA_1`，命中乐鑫 SHA 外设）；
+- `tools/srtp_hw_patch/apply_srtp_hw_patch.py`：幂等注入 / `--revert` 回滚；
+- `components/rtc_peer/src/rtc_srtp.c`：启动时用 libsrtp 官方测试向量做一次性自检，
+  失败则拒绝建立 SRTP（fail-fast，避免静默花屏）。
+
+协议不变：仍是 DTLS-SRTP `AES_CM_128_HMAC_SHA1_80`，App / 后端 / iotturn 零改动。
+
+#### 状态
+
+- 已编译：`ESP_P4_CAT.bin 0x218600`（IDF v6.0.2）。
+- **已实机验证（2026-12-09，DDY_7C0C5F1C1A8E，单观看者 / 1.25M）**：
+  `TX 30s: 4272 pkt (142/s) srtp=245µs`（基线 471µs，-48%）、`pc_send=6%`（基线 14%）、
+  `TEMP 21.8→35.8°C`、浏览器 25fps / 丢包 0 / nack 0 / 解码率 98.5% / 首帧 0.77s。
+- 详细文档：`docs/SRTP硬件加速_修复_2026-12-09.md`。
+
+### 29.28 2026-12-09 重传逐包整形：NACK 不再一次性灌满 C5 发射队列
+
+#### 现象（2026-12-09 13:00，DDY_7C0C5F1C1A8E）
+
+单观看者 P2P 1.25M 播放中突发卡死，页面 `fps 0.0 / 丢包 +50/s / rtt 16→135ms`，
+随后触发 `hardResetSignaling` 自动重连。设备侧（串口 `--no-reset` 采集）同一窗口：
+
+```
+RX 30s: cum=1050(+412) nack=+788 retx=+6119/+2496 (miss4164 lim+1282 nf+1214) pli=+6 remb=121k
+RX 30s: cum=1670(+620) ... 同一窗口 sd=+38
+TX 30s: 2433 pkt (81/s) srtp=252µs
+```
+
+- 设备**没有重启**（`rst:0x` 计数 0）、Wi-Fi 没断线，是接收端真实丢包
+  （页面「丢包」计数与设备 RR 的 `cum` 完全一致，最后都停在 1670）。
+- 30s 内正常媒体包 2433，重传却补了 **6119** 个（2.5 倍），令牌桶 400/s
+  挡掉 1282，缓存 640 槽仍有 1214 个找不到 → 浏览器补不齐帧 → fps 0 → PLI
+  要 IDR → 40KB 突发 → 更堵，正反馈。
+- `sd=+38` = `sendto()` 返回 ENOBUFS/EAGAIN，即 **C5 发射队列被打满**；
+  esp_hosted 吞掉上游错误，P4 侧看起来零丢弃，浏览器侧成片丢包。
+
+#### 根因
+
+NACK 是一次点十几个 seq 的突发。旧逻辑只做「每秒 400 包」的令牌桶，
+同一毫秒内连发 16×1.4KB≈22KB，直接灌满 C5 队列；丢掉的包又被浏览器重复点名，
+重传量继续放大。**限流维度是「包/秒」，不是「空口节奏」**。
+
+#### 改动（`components/rtc_peer/src/rtc_session.c`）
+
+1. 新增动态预算：`预算 = 媒体包速 × 2`（入缓存包速代表当前发送速率），
+   夹在 `[30, 400]`（中继夹 `[30, 50]`）——媒体 + 重传 ≈ 3× 码率上限，
+   与 V821 的 3× pacing 对齐；链路一紧先牺牲补包而不是主码流。
+2. 新增逐包整形门：任意两个重传包至少间隔 `max(1e6/预算, 900µs)`（中继 2900µs，
+   与媒体 pacing 同一套节奏）；早于整形时刻的 NACK **直接丢弃不排队**，
+   Chrome 会按 jitter buffer 再点名，避免在 RX 任务里阻塞。
+3. 新计数 `g_retx_paced` → `RX 30s` 日志新增 `pace+%u`，与 `lim+`（令牌桶）、
+   `nf+`（缓存里没有）分开归因。
+4. `rtc_link_retx_stats_alt()` 增加第 5 个出参，`rtc_link.h/.c` 同步。
+
+#### 状态
+
+- 已编译烧录：`ESP_P4_CAT.bin 0x218770`（IDF v6.0.2）。
+- **实机稳态验证（13:12~13:15，单观看者 1.25M P2P）**：
+  `RX 30s: cum=0 nack=+5 retx=+4/+0 (lim+0 pace+1 nf+0) sd=+0`、
+  页面 25fps / 丢包 0 / 解码率 100% / 首帧 0.93s、
+  `TX 30s: srtp=238µs`、`pc_send=1% / rtc_session=0%`。
+- 整形门已生效（`pace+1`）且不影响补包（4 个命中全部补发成功，`miss=0`）。
+- **尚未等到自然突发复现**：下一次 2.4G 突发时的 `cum` 增量、`pace+/lim+/nf+`
+  与页面是否还卡到 0fps，需要在真实拥塞时段复核。
+
+#### 29.28 补充（2026-12-09 13:40）A/B 结论：丢包与 SRTP 无关，是编码器大帧超发
+
+同一台设备、同一网络、同一时段做了 A/B：
+
+| 固件 | 结果 |
+|---|---|
+| 硬件 SRTP | `cum` 每 30s 涨 300~600，nack 风暴，REMB 掉到 166~359k |
+| **纯软件 SRTP** | **同样丢**：`cum=90 / nack+159 / retx miss 571`、页面 `丢包 +6/s / nack +29/s`、fps 一度 0 |
+
+两种 SRTP 都会丢 ⇒ **排除 SRTP 数据面**。真正的触发条件是编码器输出：
+
+```
+VID 30s: size=12945B/f  sndmax=156200us/231240B  gapmax=501191us  rc_budget=1280k   ← 丢包窗口
+H264D: [stats] size=10534 bitrate=1310720 big40=48 maxKB=225 encmax=1000190us       ← 同一窗口
+VID 30s: size=5102B/f   sndmax=... maxKB=0      big40=0                            ← 之前, cum=0
+```
+
+- 平均 **12.9KB/帧 ≈ 2.6Mbps**（目标 1.28M），单帧最大 **225KB**，30s 内 48 帧 >40KB；
+- 225KB 帧按 900µs/包要连发 ~170 个包 ≈150ms，`gapmax` 到 501ms；C5/AP 队列被打满后
+  成片丢包 → NACK 风暴 → REMB 崩塌 → 页面 `hardResetSignaling` 重连；
+- 小帧窗口（5.1KB/帧、maxKB=0）`cum` 恒为 0。
+
+即：**1.25M 的码率上限对编码器没有约束力**。复杂/噪声画面下 QP 顶到 48 仍输出 2.6M，
+超发部分在 2.4G 上变成突发丢包。后续要彻底解决必须约束编码器（QP 上限 51 / 720p /
+降帧率 / 大帧自适应 pacing 四选一，均已评估，待用户决策）。
+
+另外修了 `web/index.html` 的统计 bug：`__getStats()` 原来把所有 succeeded 的
+candidate-pair 依次覆盖，日志里 `path` 常显示成 relay↔relay，实际媒体走的是
+host↔host 局域网直连（`isLan:true, rtt 18ms`）。现在只取 `transport.selectedCandidatePairId`
+对应的那条 pair。
+
+#### 29.28 回退（2026-12-09 13:38）：重传整形在中继模式下把补包全丢光
+
+按 §29.28 加的「逐包整形门」实测在中继模式下是**负优化**，已整体回退
+（`rtc_session.c` / `rtc_link.c` / `rtc_link.h` / `esp_webrtc.c` 全部还原，
+`ESP_P4_CAT.bin` 回到 `0x218600`）。
+
+中继档预算只有 50 包/s → 整形间隔 20ms，而 Chrome 的 NACK 是一次点十几个 seq 的突发：
+
+```
+中继会话（带整形门）
+RX 30s: cum=895  nack=+214  retx=+339/+1  (miss1184)  pli=+59  remb=3368k→327k
+页面: fps 0.0  丢包 895(+6/s)  nack +28/s  解码率 57.5%
+ICE 30s: rtt=167ms
+```
+
+- 1586 个 NACK 请求/30s 被整形门直接丢弃 → 补包补不上 → 每 30s **59 个 PLI**
+  → 每个 PLI 逼一个 IDR，IDR 也要走同一条中继 → 越补越堵，解码率掉到 57%；
+- 回退后同一模式、同一网络：
+
+```
+RX 30s: cum=0  nack=+7  retx=+25/+0 (miss0) pli=+0 remb=3561k
+RX 30s: cum=0  nack=+0  retx=+0        pli=+0 remb=3791k
+页面: fps 25.0  丢包 0(+0/s)  解码率 100%  rtt 63ms
+path: relay 118.195.165.43:39010 <- relay 118.195.165.43:39004
+```
+
+结论：**P2P/中继两种模式都不该用「丢弃式」整形**。真要限制重传突发，只能用
+排队+按预算发送（本仓 NACK 处理里已有 `rtc_retx_pacing_wait()` 做逐包 900/2900µs
+节奏 + 50/400 包每秒令牌桶），不能在入口直接丢包。§29.28 的改动仅保留为结论记录。

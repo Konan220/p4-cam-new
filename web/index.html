@@ -912,6 +912,15 @@
       };
       const candMap = {};
       const addrMap = {};
+      /* ⚠️ 必须只取「被选中的」pair: succeeded 的 pair 可能有多条 (host/srflx/relay),
+       * 以前按 forEach 顺序后者覆盖前者, 常常把日志里的 path 显示成 relay,
+       * 实际媒体走的是 host 直连 —— 会把人带偏到"中继丢包"上。 */
+      let selPairId = null;
+      stats.forEach(s => {
+        if (s.type === 'transport' && s.selectedCandidatePairId) {
+          selPairId = s.selectedCandidatePairId;
+        }
+      });
       stats.forEach(s => {
         if (s.type === 'local-candidate' || s.type === 'remote-candidate') {
           candMap[s.id] = (s.candidateType || '?') + ' ' + (s.address || '') + ':' + (s.port || '');
@@ -931,6 +940,9 @@
           }
         }
         if (s.type === 'candidate-pair' && s.state === 'succeeded') {
+          if (selPairId ? s.id !== selPairId : !s.nominated) {
+            return;   /* 只取 transport 选中的 pair; 没有该项时退回“被提名” */
+          }
           out.rtt = s.currentRoundTripTime;
           out.path = (candMap[s.localCandidateId] || '?') + '  <-  ' + (candMap[s.remoteCandidateId] || '?');
           out.availBitrate = s.availableOutgoingBitrate || 0;
