@@ -79,7 +79,7 @@ void mqtt_event_handler_cb(const mqtt_client_event_t *event) {
             }
             cJSON_AddNumberToObject(json, "width", M2M_WIDTH);
             cJSON_AddNumberToObject(json, "height", M2M_HEIGHT);
-            cJSON_AddNumberToObject(json, "fps", M2M_FPS);
+            cJSON_AddNumberToObject(json, "fps", v4l2_m2m_get_fps());
             {
                 int br = v4l2_m2m_get_bitrate();
                 if (br > 0) {

@@ -12,6 +12,7 @@ set(component_srcs
     "src/esp_peer_signaling.c"
     "src/esp_webrtc_version.c"
     "src/udp_hook.c"
+    "src/video_fps.c"
 )
 
 if(CONFIG_ESP_WEBRTC_VIDEO_ENC_DIRECT)

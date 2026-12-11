@@ -181,8 +181,8 @@ extern int udp_tx_enobufs(void);
 #define ABR_PRESSURE_ENOBUFS 5     /* 5s 窗口 UDP ENOBUFS 增量 >=5 -> 链路被挤压 */
 #define ABR_PRESSURE_DROPS   8     /* 5s 窗口有观看者丢帧增量 >=8 才降档
                                     * (LAN 瞬时 send_pool 抖动也会丢 3~5 帧, 阈值太低会误降) */
-#define ABR_CLEAN_WINS       3     /* 连续 3 个干净窗口 (15s) 才试探加回
-                                    * (原 6 = 30s, 降档后回升太慢) */
+#define ABR_CLEAN_WINS       2     /* 连续 2 个干净窗口 (10s) 就试探加回
+                                    * (3 = 15s 太慢: 镜头抖动误降后画面要糊 10~25s) */
 #define ABR_WARMUP_MS        6000  /* 建连后 6s 暖机: 建连瞬态本来就会撑队列 */
 /* 码率变更冷却: esp_h264 重配码率要拿编码锁 (单帧 34~36ms, 40ms 预算只剩 4ms),
  * 重配期间必须挡住喂帧任务 -> 发送间隔出现 100ms 级空洞。实测 ABR 每 5s 改一次
@@ -214,6 +214,18 @@ extern int udp_tx_enobufs(void);
 #define ABR_REMB_HEADROOM    92             /* 只用到 REMB 的 92%, 留余量 */
 #define ABR_REMB_ALPHA       4              /* EMA: new = (old*3 + sample)/4 */
 
+/* ---------------- 帧率自适应 (2026-12-11) ----------------
+ * 帧率不再是编译期常量: 目标值运行时可调, 限定 [M2M_FPS_MIN(20), M2M_FPS_MAX(25)],
+ * 默认 M2M_FPS_DEFAULT(22)。ABR 只用 20~22 这一段:
+ *   - 积压/弱网连续 2 个窗口确认后 -> 每 10s 降 1fps, 最低 20;
+ *   - 连续 2 个干净窗口 (10s) -> 回升 1fps, 最高回到 22。
+ * 降帧率时 esp_h264 的码控会同步重配, 单帧预算 = bitrate/fps 变大,
+ * 所以弱网时先"少发一点、每帧更实", 而不是只把码率压到画面发软。
+ * 上限 25 只留给外部显式调用, 自动控制不主动超过 22。 */
+#define ABR_FPS_STEP_HOLD_MS 10000
+#define ABR_FPS_PRESSURE_WINS 2   /* 连续 2 个压力窗口 (10s) 才降, 挡瞬时抖动 */
+#define ABR_FPS_RECOVER_WINS  2   /* 连续 2 个干净窗口 (10s) 才回升 */
+
 static uint32_t s_ab_cur;          /* 当前码率 */
 static uint32_t s_ab_ceiling;      /* 应用层静态档位 (0 = 需重新武装) */
 static uint32_t s_ab_upper;        /* 动态上限 = REMB 推导, 夹到路径硬上限 */
@@ -226,6 +238,10 @@ static uint32_t s_ab_enobufs;      /* 上次采样的 ENOBUFS 累计值 */
 static uint32_t s_ab_drops;        /* 上次采样的丢帧累计值 */
 static uint32_t s_ab_nack;         /* 上次采样的视频 NACK 累计值 (算 NACK/s) */
 static uint32_t s_ab_cum;          /* 上次采样的 RR 累计丢包数 (算真实丢包增量) */
+static int      s_ab_fps = M2M_FPS_DEFAULT;  /* 当前编码目标帧率 (20~22, 默认 22) */
+static int      s_ab_fps_clean_wins;   /* 帧率回升的连续干净窗口计数 */
+static int      s_ab_fps_press_wins;   /* 帧率下降的连续压力窗口计数 */
+static int64_t  s_ab_last_fps_change_ms; /* 上次帧率变更时刻 (变更冷却用) */
 static int64_t  s_last_vid_send_ms;/* 最近一次真正发出视频帧的时刻 (判"有人在看") */
 static bool     s_vid_frame_ready;  /* 上一轮取到了视频帧 -> 发送循环不必 sleep */
 /* 视频帧发送间隔的最大值 (µs), 每 30s 汇总后清零。用于区分「设备侧停发」与
@@ -280,7 +296,6 @@ static void abr_step(webrtc_t *rtc, int64_t now_ms)
     uint32_t drops_d = drops - s_ab_drops;
     s_ab_enobufs = enobufs;
     s_ab_drops = drops;
-    (void)drops_d;
 
     /* ---- 路径 + REMB 快照。get_debug 取不到锁时返回全 0, 用 remote_port 判定快照有效 ---- */
     static rtc_link_debug_t dbg;      /* 结构较大, 不放任务栈 */
@@ -337,6 +352,12 @@ static void abr_step(webrtc_t *rtc, int64_t now_ms)
         s_ab_clean_wins = 0;
         s_ab_armed_ms = now_ms;
         s_ab_last_change_ms = now_ms;
+        /* 新会话从默认帧率起手 (上一会话降过档不留进来) */
+        s_ab_fps = M2M_FPS_DEFAULT;
+        s_ab_fps_clean_wins = 0;
+        s_ab_fps_press_wins = 0;
+        s_ab_last_fps_change_ms = now_ms;
+        v4l2_m2m_set_fps(s_ab_fps);
         /* 新会话的基线: 不重置的话第一轮会把整条历史 NACK / cum 当成「刚刚发生」 */
         rtc_link_rr_stats(NULL, &s_ab_cum, NULL, NULL);
         s_ab_nack = rtc_link_nack_count();
@@ -376,9 +397,57 @@ static void abr_step(webrtc_t *rtc, int64_t now_ms)
     s_ab_nack = nack_now;
     uint32_t nack_per_s = nack_d / 5;                /* 5s 窗口 -> 每秒 */
     bool lossy = (cum_d >= 3);
-    bool heavy = (frac_pct >= 8) || (lossy && nack_per_s >= 25) ||
-                 (enobufs_d >= ABR_PRESSURE_ENOBUFS);
-    bool light = (frac_pct >= 2) || (lossy && nack_per_s >= 10);
+    /* ⚠️⚠️ 2026-12-11 抗抖动: **瞬时丢包率不能单独当拥塞证据**。
+     * 镜头抖动时 P 帧从 ~10KB 涨到 40~90KB, 这批大帧的突发会让 RTCP RR 的
+     * fraction_lost 单周期顶到 8%+, 而 cum_d 不涨(包最后都到了, 实测页面
+     * lost 恒定、rtt 14ms)。旧逻辑只看 frac_pct -> down-fast ×3/4 直接砸到
+     * 0.96M 地板, 再叠加 10s 冷却 + 15s 回升 -> 抖动后 10~25s 画面都发软发噪。
+     * 现在: 只有「真实累计丢包」(cum_d>=3) 才用 fraction/NACK 当降档依据;
+     * 运动突发改由上方帧率自适应 (22->20, 每帧预算 +10%) 吸收。
+     * ⚠️ ENOBUFS 保留独立触发: 它是本地发送队列真的溢出, 不能等对端丢包才降。 */
+    bool heavy = (enobufs_d >= ABR_PRESSURE_ENOBUFS) ||
+                 (lossy && ((frac_pct >= 8) || (nack_per_s >= 25)));
+    bool light = lossy && ((frac_pct >= 2) || (nack_per_s >= 10));
+
+    /* ---- 帧率自适应: 压力持续时 22 -> 20 逐档降, 干净后逐档回 22 ----
+     * 与码率共用压力信号, 但更保守: 连续 2 个窗口 (10s) 确认压力才降,
+     * 连续 2 个干净窗口才升, 且两档变更间隔 >=10s —— 避免 ABR 把帧率
+     * 当码率一样快降快升。降帧率让码控的单帧预算 (bitrate/fps) 变大,
+     * 这是"画面变实"的直接来源, 上限仍是默认 22, 不自动超过。 */
+    bool fps_pressure = heavy || (drops_d >= ABR_PRESSURE_DROPS);
+    if (fps_pressure) {
+        if (s_ab_fps_press_wins < 100) {
+            s_ab_fps_press_wins++;
+        }
+        s_ab_fps_clean_wins = 0;
+    } else {
+        s_ab_fps_press_wins = 0;
+        if (s_ab_fps < M2M_FPS_DEFAULT) {
+            if (s_ab_fps_clean_wins < 100) {
+                s_ab_fps_clean_wins++;
+            }
+        } else {
+            s_ab_fps_clean_wins = 0;
+        }
+    }
+    if (now_ms - s_ab_last_fps_change_ms >= ABR_FPS_STEP_HOLD_MS) {
+        if (s_ab_fps_press_wins >= ABR_FPS_PRESSURE_WINS && s_ab_fps > M2M_FPS_MIN) {
+            s_ab_fps--;
+            s_ab_fps_press_wins = 0;
+            s_ab_last_fps_change_ms = now_ms;
+            v4l2_m2m_set_fps(s_ab_fps);
+            ESP_LOGW(TAG, "ABR fps down -> %d (enobufs+%u drops+%u rr=%u%% nack=%u/s)",
+                     s_ab_fps, (unsigned)enobufs_d, (unsigned)drops_d,
+                     (unsigned)frac_pct, (unsigned)nack_per_s);
+        } else if (s_ab_fps_clean_wins >= ABR_FPS_RECOVER_WINS &&
+                   s_ab_fps < M2M_FPS_DEFAULT) {
+            s_ab_fps++;
+            s_ab_fps_clean_wins = 0;
+            s_ab_last_fps_change_ms = now_ms;
+            v4l2_m2m_set_fps(s_ab_fps);
+            ESP_LOGI(TAG, "ABR fps up -> %d (clean)", s_ab_fps);
+        }
+    }
 
     uint32_t next = s_ab_cur;
     const char *why = NULL;

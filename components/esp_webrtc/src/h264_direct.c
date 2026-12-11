@@ -12,7 +12,8 @@
  *   该实现已在 ESP32-P4 rev3.2 + SC2336 1080p 上实测 (P2P 22~27fps / 丢包 0)。
  *   本次移植保留其"select 等帧 + 4 块采集缓冲 + 固定步进 PTS"等关键结论,
  *   但 PTS **单位必须改写**: 参考工程用 rtc_peer(真 90kHz), 本项目 esp_peer 会把
- *   RTP ts ×300 -> 步进应是 (1e6/fps)*3/10000 = 12@25fps (见 §6 注释与 docs.md §26)。
+ *   RTP ts ×300 -> 步进应是 (1e6/fps)*3/10000 = 12@25fps (见 §6 注释与 docs.md §26);
+ *   本项目编码目标帧率运行时可调 (默认 22, 范围 20~25), 步进由 v4l2_m2m_get_fps() 推导。
  *   同时保留本项目 (p4_-cam) 原有的下列语义:
  *     - v4l2_m2m_set_frame_hook(): 抓拍组件 camera_capture 的唯一取帧入口,
  *       任何"跳帧/丢帧"路径都必须调用钩子 (见 docs/P4相册无照片 修复记录);
@@ -106,7 +107,7 @@
 #define ENC_OUT_SIZE    (256 * 1024)
 
 /* 直连模式的编码参数: 这里 BITRATE 就是真实目标码率 (不再有 M2M 的 fps==GOP 陷阱)。
- * 1.25Mbps / 1080p25 / GOP 120(4.8s) / QP 36..48
+ * 1.25Mbps / 1080p25 采集、22fps 编码 / GOP 120(5.45s) / QP 36..48
  * ⚠️ 2026-12-04 从 2M 降到 1.25M: 与中继档统一（用户要求「P2P 与中继同画质」）。
  *   这是**建连起手值**，link up 后 app 会按路径再下发一次同样的 1280k，
  *   降下来的目的是别在 warm-up 阶段先按 2M 攒出一波突发。 */
@@ -185,7 +186,10 @@ static struct {
     int       height;
 } s_ctx = { .cap_fd = -1, .cur_block = -1 };
 
-static uint32_t s_pts_next = 0;   /* 90kHz 固定步进时间戳 */
+static uint32_t s_pts_next = 0;   /* 1/300s 单位 (库内再 ×300 = 90kHz RTP ts) */
+/* 驱动未填 cap.timestamp 时的固定步进余数累加器: 22fps 不能整除 300,
+ * 用它把步进交替成 13/14, 平均严格 22fps, 避免 PTS 长期漂移。 */
+static uint32_t s_pts_step_rem = 0;
 
 static uint8_t *s_send_buf[SEND_BUF_NUM];
 static bool     s_send_use[SEND_BUF_NUM];
@@ -201,8 +205,8 @@ static _Atomic uint32_t s_drop_active;
 static _Atomic uint32_t st_frames, st_fps, st_last_size, st_enc_us, st_bitrate, st_bytes;
 static _Atomic uint32_t st_drop_pool, st_drop_queue, st_drop_big, st_idr, st_drop_dup_idr;
 static _Atomic uint32_t st_drop_fps;     /* 为对齐目标帧率而主动抽掉的采集帧数 */
-/* 抽帧累加器: 每帧 +M2M_FPS, 达到 M2M_SRC_FPS 就保留并减去。保证 25->20 时
- * 长期严格是每 5 帧留 4 帧, 不受调度抖动影响 (不靠时间戳判断)。 */
+/* 抽帧累加器: 每帧 +目标fps, 达到 M2M_SRC_FPS 就保留并减去。目标 22 时
+ * 长期严格是每 25 帧留 22 帧 (丢 3 帧), 不受调度抖动影响 (不靠时间戳判断)。 */
 static uint32_t s_dec_acc;
 static _Atomic uint32_t st_idr_sent, st_last_idr_size;   /* 实际发出的 IDR 个数与最近体积 */
 static _Atomic uint32_t st_big_frame, st_max_frame;      /* 30s 窗口内 >40KB 的帧数与最大帧 */
@@ -584,7 +588,7 @@ int v4l2_m2m_init(void)
     esp_h264_enc_cfg_hw_t cfg = {
         .pic_type = ESP_H264_RAW_FMT_O_UYY_E_VYY,
         .gop      = HD_GOP,
-        .fps      = M2M_FPS,
+        .fps      = (uint8_t)v4l2_m2m_get_fps(),
         .res      = { .width = (uint16_t)s_ctx.width, .height = (uint16_t)s_ctx.height },
         .rc       = { .bitrate = HD_BITRATE, .qp_min = HD_MIN_QP, .qp_max = HD_MAX_QP },
     };
@@ -640,7 +644,7 @@ int v4l2_m2m_init(void)
 
     atomic_store(&st_bitrate, HD_BITRATE);
     ESP_LOGI(TAG, "init ok: %dx%d@%d bitrate=%d gop=%d qp=%d..%d pic=OUEV (direct, no /dev/video11)",
-             s_ctx.width, s_ctx.height, M2M_FPS, HD_BITRATE, HD_GOP, HD_MIN_QP, HD_MAX_QP);
+             s_ctx.width, s_ctx.height, v4l2_m2m_get_fps(), HD_BITRATE, HD_GOP, HD_MIN_QP, HD_MAX_QP);
     return 0;
 
 fail:
@@ -737,19 +741,24 @@ static bool feed_once(void)
         s_prev_dq_us = dq;
     }
 
-    /* 2. 抽帧 (仅当 M2M_FPS < M2M_SRC_FPS 时; 当前两者都是 25, 本段编译期消失)。
+    /* 2. 抽帧 (运行时目标帧率 < 采集帧率时生效; 目标 20~25, 默认 22)。
      * 采集 25fps、编码只要更低帧率时按累加器比例丢弃, 保证长期比例精确。
      * ⚠️ 必须放在 cache msync 之前且整帧跳过: 抽掉这一帧就不再花 5ms 做
      * 3.1MB 的 invalidate, 也不再花 34~37ms 编码, 这才是真正的省负载。
      * 抓拍钩子不在被抽掉的帧上调用 —— 下一帧(≤50ms 后)会正常触发, 相册不受影响。 */
-    if (M2M_SRC_FPS > M2M_FPS) {
-        s_dec_acc += (uint32_t)M2M_FPS;
-        if (s_dec_acc < (uint32_t)M2M_SRC_FPS) {
-            ioctl(s_ctx.cap_fd, VIDIOC_QBUF, &cap);
-            atomic_fetch_add(&st_drop_fps, 1);
-            return true;
+    {
+        const int fps = v4l2_m2m_get_fps();
+        if (M2M_SRC_FPS > fps) {
+            s_dec_acc += (uint32_t)fps;
+            if (s_dec_acc < (uint32_t)M2M_SRC_FPS) {
+                ioctl(s_ctx.cap_fd, VIDIOC_QBUF, &cap);
+                atomic_fetch_add(&st_drop_fps, 1);
+                return true;
+            }
+            s_dec_acc -= (uint32_t)M2M_SRC_FPS;
+        } else {
+            s_dec_acc = 0;   /* 目标 = 采集帧率: 清空欠账, 避免下次切档连丢 */
         }
-        s_dec_acc -= (uint32_t)M2M_SRC_FPS;
     }
 
     /* 3. DMA 写完 -> CPU/编码器读取前 invalidate cache (1080p 3.1MB, 本循环第二大开销) */
@@ -802,8 +811,15 @@ static bool feed_once(void)
     {
         int64_t cap_us = (int64_t)cap.timestamp.tv_sec * 1000000 + (int64_t)cap.timestamp.tv_usec;
         if (cap_us <= 0) {
-            /* 驱动没填时间戳时退回固定步进 (保持旧行为, 至少能出图) */
-            const uint32_t step = (uint32_t)((1000000u / (uint32_t)(M2M_FPS > 0 ? M2M_FPS : 25)) * 3u / 10000u);
+            /* 驱动没填时间戳时退回固定步进 (至少能出图)。步进单位是 1/300s,
+             * 目标帧率不能整除 300 -> 用余数累加器交替 N/N+1, 平均严格等于目标。 */
+            const uint32_t fps = (uint32_t)v4l2_m2m_get_fps();
+            uint32_t step = 300u / fps;
+            s_pts_step_rem += 300u % fps;
+            if (s_pts_step_rem >= fps) {
+                s_pts_step_rem -= fps;
+                step++;
+            }
             uint32_t now_pts = (uint32_t)(esp_timer_get_time() * 3 / 10000);
             if (s_pts_next == 0) {
                 s_pts_next = now_pts;
@@ -1026,11 +1042,12 @@ static bool feed_once(void)
                 uint32_t enc_d = enc - s_stats_last_enc;
                 uint32_t lost_d = lost - s_stats_last_lost;
                 float fps = (float)enc_d * 1000000.0f / (float)(now - s_stats_last_us);
-                ESP_LOGI(TAG, "[stats 30s] fps=%.1f enc=%u (+%u) LAST=%u (+%u) "
+                ESP_LOGI(TAG, "[stats 30s] fps=%.1f fpsT=%d enc=%u (+%u) LAST=%u (+%u) "
                               "enc_ms=%.1f size=%u bitrate=%u IDR=%u "
                               "(qfull=%u poolfull=%u big=%u dupidr=%u idrKB=%u dec=%u) msync=%lldus feed=%lldus "
                               "pgap=%lldus dqgap=%lldus encmax=%lldus msyncmax=%lldus big40=%u maxKB=%u idrReal=%u",
-                         fps, (unsigned)enc, (unsigned)enc_d, (unsigned)lost, (unsigned)lost_d,
+                         fps, v4l2_m2m_get_fps(), (unsigned)enc, (unsigned)enc_d,
+                         (unsigned)lost, (unsigned)lost_d,
                          (float)atomic_load(&st_enc_us) / 1000.0f,
                          (unsigned)atomic_load(&st_last_size),
                          (unsigned)atomic_load(&st_bitrate), (unsigned)atomic_load(&st_idr),
@@ -1211,7 +1228,7 @@ int v4l2_m2m_start(void)
         return -1;
     }
 
-    ESP_LOGI(TAG, "streaming started (%dx%d@%d, direct esp_h264)", s_ctx.width, s_ctx.height, M2M_FPS);
+    ESP_LOGI(TAG, "streaming started (%dx%d@%d, direct esp_h264)", s_ctx.width, s_ctx.height, v4l2_m2m_get_fps());
     return 0;
 }
 
@@ -1342,6 +1359,30 @@ int v4l2_m2m_restart_session(int bps)
     }
     v4l2_m2m_fast_start(true);
     return 0;
+}
+
+/* 帧率变更钩子 (覆盖 video_fps.c 的弱符号)。
+ * 直连路径必须把新 fps 写进编码器: 码控每帧预算 = bitrate/fps,
+ * 只改抽帧比例而不同步 fps 的话, 总码率会同比缩水, 单帧比特并没变多。
+ * set_fps 内部会重配 rc 并刷新 SPS 里的 timing_info, 需要在编码锁内做。 */
+void v4l2_m2m_fps_changed(int fps)
+{
+    if (s_ctx.param == NULL) {
+        return;
+    }
+    if (s_enc_lock) {
+        xSemaphoreTake(s_enc_lock, portMAX_DELAY);
+    }
+    if (s_ctx.param != NULL) {
+        esp_h264_err_t err = esp_h264_enc_set_fps(
+            (esp_h264_enc_param_handle_t)s_ctx.param, (uint8_t)fps);
+        if (err != ESP_H264_ERR_OK) {
+            ESP_LOGW(TAG, "set_fps(%d) failed err=%d", fps, (int)err);
+        }
+    }
+    if (s_enc_lock) {
+        xSemaphoreGive(s_enc_lock);
+    }
 }
 
 uint32_t v4l2_m2m_get_drop_active(void)

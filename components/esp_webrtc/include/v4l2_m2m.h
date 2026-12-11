@@ -21,14 +21,16 @@ extern "C" {
 /* ============ 编码参数 (编译期默认, 可调) ============ */
 #define M2M_WIDTH   1920
 #define M2M_HEIGHT  1080
-/* 编码帧率。传感器/ISP 固定出 M2M_SRC_FPS(25) 帧, 这里低于源帧率时由
- * h264_direct.c 的 feed_once 按比例抽帧 (抽掉的不做 cache 同步也不编码, 直接 QBUF)。
- * 2026-11-28: 产品决定先保 25fps 流畅度, 当前取 25 (= M2M_SRC_FPS,
- * 抽帧分支在编译期即消失, 零开销)。需要换档时只改这一个数:
- * 1080p 单帧硬编实测 34~37ms, 25fps 只剩 4~6ms 余量; 改 20 后每帧预算 50ms,
- * 余量升到 14~16ms (抽帧比例由 M2M_SRC_FPS/M2M_FPS 自动推导)。 */
-#define M2M_FPS     25
-/* 采集侧实际帧率 (SC2336 + ISP 输出)。用于 M2M_FPS < M2M_SRC_FPS 时的抽帧比例。 */
+/* 编码帧率: **运行时可变**, 限定 [M2M_FPS_MIN, M2M_FPS_MAX], 默认 22。
+ * 采集侧固定 M2M_SRC_FPS(25), 编码目标低于采集时由抽帧累加器按比例丢帧
+ * (抽掉的不做 cache 同步也不编码, 直接 QBUF), 长期比例精确。
+ * 2026-12-11: 帧率不再固定 —— ABR 在积压/弱网时逐档降到 20 (每帧比特变多,
+ * 画面不再只靠降码率"变软"), 链路干净后回到 22; 外部也可随时调
+ * v4l2_m2m_set_fps() 改档, 超出范围会被夹回。 */
+#define M2M_FPS_MIN     20
+#define M2M_FPS_MAX     25
+#define M2M_FPS_DEFAULT 22
+/* 采集侧实际帧率 (SC2336 + ISP 输出)。抽帧比例的分母。 */
 #define M2M_SRC_FPS 25
 /* ⚠️ esp_video 2.3.0 的 h264 设备用 `.fps = h264_video->gop`
  * (esp_video_h264_device.c:204)，码控每帧预算 = BITRATE / GOP。
@@ -135,6 +137,26 @@ uint32_t v4l2_m2m_get_drop_active(void);
 int v4l2_m2m_get_bitrate(void);
 
 /**
+ * @brief 运行时设置编码目标帧率 (抽帧比例随之改变).
+ *
+ * 帧率不再是编译期常量: 目标值夹在 [M2M_FPS_MIN(20), M2M_FPS_MAX(25)] 内,
+ * 默认 M2M_FPS_DEFAULT(22)。实际采集仍固定 25fps, 编码侧按比例抽帧。
+ * 直连 esp_h264 路径会同步更新编码器 fps (码控每帧预算 = bitrate/fps),
+ * 所以降帧率换来的是每帧更多比特, 而不是总码率同比缩水。
+ *
+ * @param fps 目标帧率 (越界自动夹紧)
+ * @return 实际生效的帧率
+ * @note 改档要拿编码锁 (~36ms 单帧编码时间), 建议变更间隔 >= 10s。
+ */
+int v4l2_m2m_set_fps(int fps);
+
+/** @brief 当前编码目标帧率 (20~25, 默认 22)。 */
+int v4l2_m2m_get_fps(void);
+
+/** @brief 帧率变更通知 (内部钩子: 直连路径覆盖它同步 esp_h264 的 fps)。 */
+void v4l2_m2m_fps_changed(int fps);
+
+/**
  * @brief 强制下一帧为 IDR (I_PERIOD=1 持续 FORCE_IDR_MS 后自动恢复 M2M_I_PERIOD).
  *        浏览器新连接后立即调用 -> 首帧即关键帧, 无需等 GOP 边界.
  */
@@ -149,7 +171,7 @@ void v4l2_m2m_fast_start(bool on);
 
 /**
  * @brief 设置编码器活跃状态（是否有人在观看）。
- *        on=true : 满速喂帧(25fps) + 队列满触发强制 IDR/自愈;
+ *        on=true : 满速喂帧(采集 25fps) + 队列满触发强制 IDR/自愈;
  *        on=false: 降低喂帧频率(空闲省电) + 抑制无意义的强制 IDR/自愈循环。
  *        连接成功时置 true，断开后置 false；置 true 时会清空积压僵尸帧。
  */

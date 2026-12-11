@@ -107,6 +107,7 @@ static volatile uint32_t s_drop_active_cnt = 0;  /* 有观看者时队列/池满
 static volatile uint32_t s_enc_cnt = 0;          /* 编码输出帧累计 (30s 统计) */
 static volatile uint32_t s_queued_cnt = 0;       /* 成功入发送队列累计 */
 static volatile uint32_t s_preskip_cnt = 0;      /* 编码前跳帧累计 (发送队列已满) */
+static volatile uint32_t s_drop_fps_cnt = 0;     /* 为对齐编码帧率主动抽掉的采集帧累计 */
 static volatile uint32_t s_qfull_cnt = 0;        /* 编码后队列满丢帧累计 */
 static volatile uint32_t s_poolfull_cnt = 0;     /* 发送池满丢帧累计 */
 static volatile uint32_t s_force_idr_cnt = 0;    /* 强制 IDR 次数 */
@@ -122,6 +123,7 @@ static volatile uint32_t s_probe_msync_us = 0;   /* raw cache msync 累计耗时
 static volatile uint32_t s_probe_iter_us = 0;    /* m2m_feed_one 单次总耗时累计 */
 static volatile uint32_t s_probe_capdq_us = 0;   /* raw DQBUF 累计耗时 */
 static volatile uint32_t s_probe_iter_n = 0;
+static uint32_t          s_dec_acc = 0;          /* 抽帧累加器 (M2M_SRC_FPS/目标fps) */
 static volatile bool     s_feeder_busy = false;  /* 喂帧任务正在处理一帧 (stop 拆除等待, §12.1⑨) */
 static volatile bool     s_feeder_running = false; /* 喂帧任务是否存活 (stop 必须等它真正退出) */
 static volatile int      s_bitrate_cur = M2M_BITRATE;  /* 当前编码码率 (ABR 读取) */
@@ -377,7 +379,7 @@ int v4l2_m2m_init(void)
     set_enc_control(s_m2m.enc_fd, V4L2_CID_MPEG_VIDEO_H264_MAX_QP, M2M_MAX_QP);
 
     ESP_LOGI(TAG, "init ok: %s -> %s, %dx%d@%d, bitrate=%d i_period=%d qp=%d..%d",
-             M2M_CAM_DEV, M2M_ENC_DEV, M2M_WIDTH, M2M_HEIGHT, M2M_FPS,
+             M2M_CAM_DEV, M2M_ENC_DEV, M2M_WIDTH, M2M_HEIGHT, v4l2_m2m_get_fps(),
              M2M_BITRATE, M2M_I_PERIOD, M2M_MIN_QP, M2M_MAX_QP);
     return 0;
 
@@ -542,9 +544,9 @@ int v4l2_m2m_start(void)
         memset(&parm, 0, sizeof(parm));
         parm.type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
         parm.parm.output.timeperframe.numerator   = 1;
-        parm.parm.output.timeperframe.denominator = M2M_FPS;
+        parm.parm.output.timeperframe.denominator = v4l2_m2m_get_fps();
         if (ioctl(s_m2m.enc_fd, VIDIOC_S_PARM, &parm) == 0) {
-            ESP_LOGI(TAG, "enc fps declared = %d/1 fps", M2M_FPS);
+            ESP_LOGI(TAG, "enc fps declared = %d/1 fps", v4l2_m2m_get_fps());
         } else {
             ESP_LOGW(TAG, "VIDIOC_S_PARM failed errno=%d (码率将按默认帧率分配)", errno);
         }
@@ -586,7 +588,7 @@ int v4l2_m2m_start(void)
 #endif /* !M2M_SYNTH_BARS */
 
     s_m2m.started = true;
-    ESP_LOGI(TAG, "M2M streaming started (%dx%d@%d)", M2M_WIDTH, M2M_HEIGHT, M2M_FPS);
+    ESP_LOGI(TAG, "M2M streaming started (%dx%d@%d)", M2M_WIDTH, M2M_HEIGHT, v4l2_m2m_get_fps());
 #if !M2M_SYNTH_BARS
     /* 启动喂帧任务 (摄像头->编码器->帧队列 流水线) */
     if (s_m2m_mutex == NULL) {   /* 会话重启会重复 start, mutex 只创建一次 (防泄漏) */
@@ -761,6 +763,26 @@ static bool m2m_feed_one(void)
         return false;
     }
     int cap_idx = cap.index;
+
+    /* 编码帧率低于采集帧率时按比例抽帧 (与 h264_direct.c 同一累加器逻辑)。
+     * 目标帧率运行时可调 (默认 22, 范围 20~25), 这里每帧重新读取。
+     * 必须在 cache msync / 编码入队之前整帧跳过, 否则省下的只有编码时间。
+     * 抓拍钩子不在被抽掉的帧上调用, 下一帧 (≤45ms) 会正常触发。 */
+    {
+        const int fps = v4l2_m2m_get_fps();
+        if (M2M_SRC_FPS > fps) {
+            s_dec_acc += (uint32_t)fps;
+            if (s_dec_acc < (uint32_t)M2M_SRC_FPS) {
+                ioctl(s_m2m.cap_fd, VIDIOC_QBUF, &cap);
+                s_drop_fps_cnt++;
+                s_feeder_busy = false;
+                return true;
+            }
+            s_dec_acc -= (uint32_t)M2M_SRC_FPS;
+        } else {
+            s_dec_acc = 0;
+        }
+    }
 
     /* 直通: /dev/video0 的 OUEV 直接 USERPTR 喂编码器 (零拷贝) */
     int64_t t_msync0 = esp_timer_get_time();
@@ -1014,7 +1036,7 @@ static void m2m_feeder_task(void *arg)
                     ESP_LOGI(TAG, "[stats 30s] fps=%.1f enc=%u (+%u) queued=%u LOST=%u (+%u) "
                                   "enc_wait P=%.1fms(%u) I=%.1fms(%u) eagain=%u "
                                   "iter=%.1fms capdq=%.1fms msync=%.1fms "
-                                  "(qfull=%u poolfull=%u preskip=%u) forceIDR=%u",
+                                  "(qfull=%u poolfull=%u preskip=%u dropfps=%u) forceIDR=%u",
                              fps, (unsigned)enc, (unsigned)enc_d, (unsigned)queued,
                              (unsigned)lost, (unsigned)lost_d,
                              p_ms, (unsigned)p_n, idr_ms, (unsigned)idr_n,
@@ -1023,7 +1045,8 @@ static void m2m_feeder_task(void *arg)
                              iter_n ? s_probe_capdq_us / (float)iter_n / 1000.0f : 0.0f,
                              iter_n ? s_probe_msync_us / (float)iter_n / 1000.0f : 0.0f,
                              (unsigned)s_qfull_cnt, (unsigned)s_poolfull_cnt,
-                             (unsigned)s_preskip_cnt, (unsigned)s_force_idr_cnt);
+                             (unsigned)s_preskip_cnt, (unsigned)s_drop_fps_cnt,
+                             (unsigned)s_force_idr_cnt);
                 }
                 s_probe_eagain = 0;
                 s_probe_idr_us = s_probe_idr_n = 0;
