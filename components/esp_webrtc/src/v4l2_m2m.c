@@ -1159,6 +1159,33 @@ int v4l2_m2m_get_bitrate(void)
     return s_bitrate_cur;
 }
 
+/* ---- ABR 观测口径 (M2M 回退路径) ----
+ * 直连路径的同名函数在 h264_direct.c; 两个文件按配置二选一编译。 */
+uint32_t v4l2_m2m_get_enc_err_count(void)
+{
+    return 0;
+}
+
+uint32_t v4l2_m2m_get_drop_fps(void)
+{
+    return s_drop_fps_cnt;
+}
+
+uint32_t v4l2_m2m_get_drop_pool(void)
+{
+    return s_poolfull_cnt;
+}
+
+uint32_t v4l2_m2m_get_drop_queue(void)
+{
+    return s_qfull_cnt + s_preskip_cnt;
+}
+
+uint32_t v4l2_m2m_get_drop_big(void)
+{
+    return 0;
+}
+
 /* 强制 IDR: 驱动无 FORCE_KEY_FRAME 控件, 用 I_PERIOD=1 (每帧 IDR) 持续一小段时间
  * 再恢复 (feed_one 自动恢复); 浏览器新连接/丢帧后调用 -> 快速恢复参考链. */
 void v4l2_m2m_force_keyframe(void)

@@ -78,6 +78,10 @@ uint32_t rtc_link_remb_bps(void);
  *        ABR 用它做降档判据。
  */
 uint32_t rtc_link_nack_count(void);
+/** 视频 NACK 里被请求重传的序号总个数 (PID + BLP 置位数), 用于算真实丢包率 */
+uint32_t rtc_link_nack_seq_count(void);
+/** 发送侧失败总数: 驱动队列满丢包 + sendto 硬错误 */
+uint32_t rtc_link_tx_fail_count(void);
 
 /** 诊断 */
 void rtc_link_get_stats(uint32_t *frames, uint32_t *bytes, uint32_t *audio,

@@ -80,6 +80,11 @@ void mqtt_event_handler_cb(const mqtt_client_event_t *event) {
             cJSON_AddNumberToObject(json, "width", M2M_WIDTH);
             cJSON_AddNumberToObject(json, "height", M2M_HEIGHT);
             cJSON_AddNumberToObject(json, "fps", v4l2_m2m_get_fps());
+            /* fps 现在是自动阶梯 (20/18/16/15) 的输出值; 平台侧需要能区分
+             * "当前 20 是稳态" 和 "被人手动钉在 20", 所以带一个模式位。 */
+            cJSON_AddStringToObject(json, "fps_mode", v4l2_m2m_fps_is_manual() ? "manual" : "auto");
+            cJSON_AddNumberToObject(json, "fps_min", M2M_FPS_MIN);
+            cJSON_AddNumberToObject(json, "fps_max", M2M_FPS_AUTO_MAX);
             {
                 int br = v4l2_m2m_get_bitrate();
                 if (br > 0) {

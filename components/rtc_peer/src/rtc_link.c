@@ -17,6 +17,9 @@
 
 /* retx 统计由 rtc_session.c 维护 (非 static 全局) */
 extern uint32_t g_retx_ok;
+extern uint32_t g_nack_seq_rx;
+extern uint32_t g_rtp_tx_err;
+extern uint32_t g_rtp_pkt_drop;
 extern uint32_t g_retx_miss;
 extern uint32_t g_retx_future;
 extern uint32_t g_retx_old;
@@ -573,6 +576,18 @@ uint32_t rtc_link_nack_count(void)
     }
     xSemaphoreGive(s_sess_lock);
     return v;
+}
+
+/* 视频 NACK 请求的重传序号个数: 比 nack_rx (RTCP 包数) 更能反映真实空口丢包 */
+uint32_t rtc_link_nack_seq_count(void)
+{
+    return g_nack_seq_rx;
+}
+
+/* 发送侧失败总数: 驱动队列满丢包 (g_rtp_pkt_drop) + sendto 硬错误 */
+uint32_t rtc_link_tx_fail_count(void)
+{
+    return g_rtp_pkt_drop + g_rtp_tx_err;
 }
 
 void rtc_link_get_debug(rtc_link_debug_t *out)

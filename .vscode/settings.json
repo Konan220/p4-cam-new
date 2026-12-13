@@ -9,7 +9,7 @@
     "IDF_TARGET": "esp32p4"
   },
   "idf.flashType": "UART",
-  "idf.port": "COM63",
+  "idf.port": "COM87",
   "clangd.path": "/Users/a1/.espressif/tools/esp-clang/esp-20.1.1_20250829/esp-clang/bin/clangd",
   "clangd.arguments": [
     "--background-index",

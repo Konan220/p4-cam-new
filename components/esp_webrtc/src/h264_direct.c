@@ -13,7 +13,8 @@
  *   本次移植保留其"select 等帧 + 4 块采集缓冲 + 固定步进 PTS"等关键结论,
  *   但 PTS **单位必须改写**: 参考工程用 rtc_peer(真 90kHz), 本项目 esp_peer 会把
  *   RTP ts ×300 -> 步进应是 (1e6/fps)*3/10000 = 12@25fps (见 §6 注释与 docs.md §26);
- *   本项目编码目标帧率运行时可调 (默认 22, 范围 20~25), 步进由 v4l2_m2m_get_fps() 推导。
+ *   本项目编码目标帧率运行时可调 (自动阶梯 20/18/16/15, 手动最高 25), 步进由
+ *   v4l2_m2m_get_fps() 推导。
  *   同时保留本项目 (p4_-cam) 原有的下列语义:
  *     - v4l2_m2m_set_frame_hook(): 抓拍组件 camera_capture 的唯一取帧入口,
  *       任何"跳帧/丢帧"路径都必须调用钩子 (见 docs/P4相册无照片 修复记录);
@@ -107,7 +108,7 @@
 #define ENC_OUT_SIZE    (256 * 1024)
 
 /* 直连模式的编码参数: 这里 BITRATE 就是真实目标码率 (不再有 M2M 的 fps==GOP 陷阱)。
- * 1.25Mbps / 1080p25 采集、22fps 编码 / GOP 120(5.45s) / QP 36..48
+ * 1.25Mbps / 1080p25 采集、20fps 编码 (自动阶梯 20/18/16/15) / GOP 100(5s@20fps) / QP 36..48
  * ⚠️ 2026-12-04 从 2M 降到 1.25M: 与中继档统一（用户要求「P2P 与中继同画质」）。
  *   这是**建连起手值**，link up 后 app 会按路径再下发一次同样的 1280k，
  *   降下来的目的是别在 warm-up 阶段先按 2M 攒出一波突发。 */
@@ -119,7 +120,9 @@
  *
  * GOP=90 (3.6s@25fps): 按 V821 建议在 60/90/120 里做 A/B。IDR 开销从
  * 5.8%@2M 降到 3.9%@2M (1080p IDR 25~45KB)。丢包恢复靠 PLI(400ms) 而不是自然 GOP。 */
-#define HD_GOP          120
+/* GOP 100 帧: 20fps=5.0s / 16fps=6.25s / 15fps=6.67s。原 120 在 15fps 下是 8s,
+ * 丢包后恢复窗口太长; 100 在 20fps 仍是 5s, IDR 开销约 4%。 */
+#define HD_GOP          100
 /* 冗余 IDR 抑制窗口: esp_h264 1.3.0 没有 force_idr, request_idr() 用「GOP 设 1
  * 再恢复」实现, 而恢复动作本身会让下一帧再出一次 IDR —— 每次强制 IDR 实际连出 2 个
  * (实测 IDR=3/30s = 自然 1 + 强制 2)。相邻两个 IDR 都能独立解码, 只留第一个即可,
@@ -170,6 +173,7 @@ typedef struct {
     int      size;
     uint32_t pts;
     int      block;
+    bool     is_idr;   /* 位流里含 NAL type 5: 入队/丢弃时做保护 */
 } d_frame_t;
 
 static struct {
@@ -187,8 +191,9 @@ static struct {
 } s_ctx = { .cap_fd = -1, .cur_block = -1 };
 
 static uint32_t s_pts_next = 0;   /* 1/300s 单位 (库内再 ×300 = 90kHz RTP ts) */
-/* 驱动未填 cap.timestamp 时的固定步进余数累加器: 22fps 不能整除 300,
- * 用它把步进交替成 13/14, 平均严格 22fps, 避免 PTS 长期漂移。 */
+/* 驱动未填 cap.timestamp 时的固定步进余数累加器: 18/16fps 不能整除 300,
+ * 用它把步进交替成 16/17、18/19, 平均严格等于目标帧率, 避免 PTS 长期漂移。
+ * (20fps=15 整、15fps=20 整, 阶梯里的两档整步进, 只有 18/16 需要累加器) */
 static uint32_t s_pts_step_rem = 0;
 
 static uint8_t *s_send_buf[SEND_BUF_NUM];
@@ -204,6 +209,9 @@ static volatile bool     s_task_alive;
 static _Atomic uint32_t s_drop_active;
 static _Atomic uint32_t st_frames, st_fps, st_last_size, st_enc_us, st_bitrate, st_bytes;
 static _Atomic uint32_t st_drop_pool, st_drop_queue, st_drop_big, st_idr, st_drop_dup_idr;
+static _Atomic uint32_t st_drop_preempt;   /* 为给 IDR 腾位置而挤掉的最老 P 帧数 */
+static _Atomic uint32_t st_enc_err;        /* 编码器错误累计 (frame_done 超时等) */
+static _Atomic uint32_t st_trunc;          /* 单帧超过输出缓冲、被丢弃(不发送截断帧)的次数 */
 static _Atomic uint32_t st_drop_fps;     /* 为对齐目标帧率而主动抽掉的采集帧数 */
 /* 抽帧累加器: 每帧 +目标fps, 达到 M2M_SRC_FPS 就保留并减去。目标 22 时
  * 长期严格是每 25 帧留 22 帧 (丢 3 帧), 不受调度抖动影响 (不靠时间戳判断)。 */
@@ -233,6 +241,7 @@ static int64_t  s_idr_burst_until;
 static bool     s_gop_restore;         /* 已把 GOP 设为 1, 编码完一帧后恢复 */
 static bool     s_second_idr;          /* 恢复 GOP 后紧跟的第二个 IDR (必须发送) */
 static bool     s_idr_pending;         /* 待发 IDR (等队列疏解) */
+static int64_t  s_idr_pending_since_us;/* pending 计时: 超过 300ms 即使没等到 2 次成功也发 */
 static char     s_idr_reason[24] = "pending";
 static int      s_ok_streak;
 static int64_t  s_last_push_ok;
@@ -255,12 +264,12 @@ static int64_t  st_encmax_us, st_msyncmax_us;
 
 static SemaphoreHandle_t s_frame_sem;   /* 编码器推帧 -> 唤醒发送任务 (替代固定 sleep 轮询) */
 
-static int frame_push(uint8_t *data, int size, uint32_t pts, int block)
+static int frame_push(uint8_t *data, int size, uint32_t pts, int block, bool is_idr)
 {
     int ret = -1;
     if (s_mutex && xSemaphoreTake(s_mutex, 50 / portTICK_PERIOD_MS) == pdTRUE) {
         if (s_cnt < FRAME_Q) {
-            s_frames[s_tail] = (d_frame_t){ data, size, pts, block };
+            s_frames[s_tail] = (d_frame_t){ data, size, pts, block, is_idr };
             s_tail = (s_tail + 1) % FRAME_Q;
             s_cnt++;
             ret = 0;
@@ -325,13 +334,38 @@ static void release_block(int idx)
     }
 }
 
-static void reset_pool_and_queue(void)
+/* keep_idr=true: 保留队列中最新的 IDR 及其之后的帧 (PLI 清队列时不能把已排队的
+ * IDR 一起清掉, 否则白白多等一次强制 IDR+编码); false: 全清 (新会话)。 */
+static void reset_pool_and_queue(bool keep_idr)
 {
     if (s_mutex && xSemaphoreTake(s_mutex, 50 / portTICK_PERIOD_MS) == pdTRUE) {
-        for (int i = 0; i < SEND_BUF_NUM; i++) {
-            s_send_use[i] = false;
+        int keep_from = s_cnt;   /* 默认全部丢弃 */
+        if (keep_idr) {
+            int idx = s_head;
+            for (int k = 0; k < s_cnt; k++) {
+                if (s_frames[idx].is_idr) {
+                    keep_from = k;   /* 记住最后一个 IDR 的位置 */
+                }
+                idx = (idx + 1) % FRAME_Q;
+            }
         }
-        s_cnt = s_head = s_tail = 0;
+        for (int k = 0; k < keep_from; k++) {
+            int idx = (s_head + k) % FRAME_Q;
+            if (s_frames[idx].block >= 0) {
+                s_send_use[s_frames[idx].block] = false;
+            }
+        }
+        if (keep_from < s_cnt) {
+            int new_cnt = s_cnt - keep_from;
+            for (int k = 0; k < new_cnt; k++) {
+                s_frames[k] = s_frames[(s_head + keep_from + k) % FRAME_Q];
+            }
+            s_head = 0;
+            s_tail = new_cnt % FRAME_Q;
+            s_cnt = new_cnt;
+        } else {
+            s_cnt = s_head = s_tail = 0;
+        }
         /* 发送任务正在持有的那一块必须保持占用: 否则喂帧任务可能立即复用它,
          * 把正在发送的帧覆盖掉 (帧内容损坏, 不崩溃但会花屏/花帧)。 */
         if (s_ctx.cur_block >= 0 && s_ctx.cur_block < SEND_BUF_NUM) {
@@ -341,6 +375,29 @@ static void reset_pool_and_queue(void)
     }
     s_last_push_ok = esp_timer_get_time();
     s_ok_streak = 0;
+}
+
+/* 队列满时给 IDR 腾位置: 丢掉队首最老的 P 帧 (IDR 会重置参考链, 它之前的
+ * P 帧对解码已无意义)。返回 true = 成功腾出一帧。 */
+static bool evict_oldest_p(void)
+{
+    bool done = false;
+    if (s_mutex && xSemaphoreTake(s_mutex, 50 / portTICK_PERIOD_MS) == pdTRUE) {
+        if (s_cnt > 0) {
+            d_frame_t *f = &s_frames[s_head];
+            if (!f->is_idr) {
+                if (f->block >= 0) {
+                    s_send_use[f->block] = false;
+                }
+                s_head = (s_head + 1) % FRAME_Q;
+                s_cnt--;
+                done = true;
+                atomic_fetch_add(&st_drop_preempt, 1);
+            }
+        }
+        xSemaphoreGive(s_mutex);
+    }
+    return done;
 }
 
 /* ==================== 关键帧 ==================== */
@@ -397,7 +454,7 @@ static bool request_idr_ex(const char *reason, bool force_flush)
      * PLI 说明这些 P 帧解出来是垃圾, 先发它们只会让 IDR 白等 6×40ms≈240ms)。
      * 周期 GOP 的 IDR 必须保留这些 P 帧, 否则每 3.6s 白丢一批。 */
     if (force_flush && s_ctx.enc_out != NULL) {
-        reset_pool_and_queue();
+        reset_pool_and_queue(true);
     }
     ESP_LOGI(TAG, "force IDR (%s)", reason);
     return true;
@@ -412,13 +469,21 @@ static bool request_idr(const char *reason)
  * 队列/池满时立刻发大 IDR 只会把链路压得更死, 等连续成功推出 2 帧后再发。 */
 static void mark_idr_pending(const char *reason)
 {
+    if (!s_idr_pending) {
+        s_idr_pending_since_us = esp_timer_get_time();
+    }
     s_idr_pending = true;
     snprintf(s_idr_reason, sizeof(s_idr_reason), "%s", reason ? reason : "pending");
 }
 
 static void maybe_fire_pending_idr(void)
 {
-    if (!s_idr_pending || s_ok_streak < 2) {
+    if (!s_idr_pending) {
+        return;
+    }
+    /* 300ms 兜底: 大帧持续冲击时 s_ok_streak 可能永远到不了 2, IDR 会被饿死 */
+    int64_t waited_us = esp_timer_get_time() - s_idr_pending_since_us;
+    if (s_ok_streak < 2 && waited_us < 300 * 1000) {
         return;
     }
     if (request_idr(s_idr_reason)) {
@@ -460,7 +525,7 @@ void v4l2_m2m_fast_start(bool on)
     /* 清掉上一条会话残留在发送队列里的包: 它们带着旧会话的 SRTP 上下文/序号,
      * 继续发只会让新会话前几帧乱序, 放大 NACK 与 PLI。 */
     if (s_ctx.started) {
-        reset_pool_and_queue();
+        reset_pool_and_queue(false);
     }
     /* 新会话首帧 IDR 必须绕开 KEYFRAME_REQ_MIN_MS 限频:
      * 切换传输模式时 (P2P<->中继) 上一条会话的 PLI 可能刚触发过 IDR,
@@ -500,7 +565,7 @@ void v4l2_m2m_set_active(bool on)
     s_viewer = on;
     if (on && s_ctx.started) {
         /* 新连接: 清掉可能积压的僵尸帧, 让发送任务立即取到新帧 */
-        reset_pool_and_queue();
+        reset_pool_and_queue(false);
         /* ⚠️ 新观看者必须立即有可解码的帧。esp_peer 1.5.3 没有 PLI 回调
          * (esp_peer_state_t 最大 16), 而 pc_send 任务常驻 (start_stream 在
          * send_going=true 时直接返回), 所以 fast_start(true) 在"无 BYE 的掉线重连"
@@ -741,7 +806,7 @@ static bool feed_once(void)
         s_prev_dq_us = dq;
     }
 
-    /* 2. 抽帧 (运行时目标帧率 < 采集帧率时生效; 目标 20~25, 默认 22)。
+    /* 2. 抽帧 (运行时目标帧率 < 采集帧率时生效; 目标 15~25, 自动阶梯稳态 20)。
      * 采集 25fps、编码只要更低帧率时按累加器比例丢弃, 保证长期比例精确。
      * ⚠️ 必须放在 cache msync 之前且整帧跳过: 抽掉这一帧就不再花 5ms 做
      * 3.1MB 的 invalidate, 也不再花 34~37ms 编码, 这才是真正的省负载。
@@ -774,9 +839,10 @@ static bool feed_once(void)
     /* 4. 编码前跳帧 (preskip): 发送队列已满 -> 本帧不编码, 直接归还。
      * 编码后再丢帧会破坏参考链 (已编码帧不发送 -> 对端缺参考帧);
      * 编码前跳帧不产生新参考帧, 对解码链影响最小。
+     * ⚠️ 有待发 IDR 时不能 preskip: 否则 IDR 永远等不到编码机会, 会饿死。
      * ⚠️ 此路径必须调用抓拍钩子: 无观看者时发送任务不消费, 队列长期为满,
      *    漏调钩子会导致"看过一次直播后 App 拍照永不出图"(docs/P4相册无照片 修复)。 */
-    if (queue_is_full()) {
+    if (queue_is_full() && !s_idr_pending && s_force_idr_until == 0) {
         if (s_frame_hook) {
             s_frame_hook(s_ctx.cap_buf[idx], (size_t)s_ctx.cap_len[idx]);
         }
@@ -879,10 +945,9 @@ static bool feed_once(void)
 
     if (err != ESP_H264_ERR_OK) {
         static int64_t s_last_log;
-        static uint32_t s_err_streak;
         int64_t now = esp_timer_get_time();
-        s_err_streak++;
-        s_enc_err_streak = s_err_streak;
+        s_enc_err_streak++;
+        atomic_fetch_add(&st_enc_err, 1);
         if (now - s_last_log > 1000000) {
             s_last_log = now;
             /* ⚠️ esp_h264 的 -3 (ESP_H264_ERR_MEM) 报 "The out buffer is too small"
@@ -897,13 +962,13 @@ static bool feed_once(void)
                      (long long)enc_us, (int)err,
                      err == ESP_H264_ERR_MEM ? "HW frame_done timeout, 非缓冲区不足"
                      : (err == ESP_H264_ERR_TIMEOUT ? "HW timeout" : "other"),
-                     (unsigned)s_err_streak,
+                     (unsigned)s_enc_err_streak,
                      (unsigned)in.raw_data.len, (unsigned)out.raw_data.len);
         }
         /* ⚠️ 连续超时时**不能**每帧都强制 IDR: IDR 是体积最大的帧, 恰恰最容易再超时,
          * 会形成「超时 -> 强制 IDR -> 更大的帧 -> 再超时」的自锁。
          * 前几次仍然重建参考链 (失败帧破坏了编码器内部参考), 之后只丢帧等自然恢复。 */
-        if (s_err_streak <= 3) {
+        if (s_enc_err_streak <= 3) {
             request_idr("enc error");
         }
         s_ok_streak = 0;
@@ -914,7 +979,23 @@ static bool feed_once(void)
     /* 6. 编码输出由 DMA 写入, CPU 读取前同步 */
     size_t out_len = out.length;
     if (out_len > s_ctx.enc_out_cap) {
-        out_len = s_ctx.enc_out_cap;
+        /* ⚠️ 超过 256KB 输出缓冲: 绝不能截断后发送 (截断的 IDR/P 会让解码器
+         * 花屏并触发 PLI 循环), 直接丢弃并请求 IDR 重建参考链。 */
+        static int64_t s_last_trunc_log;
+        int64_t now = esp_timer_get_time();
+        if (now - s_last_trunc_log > 2000000) {
+            s_last_trunc_log = now;
+            ESP_LOGW(TAG, "frame %u B > enc_out_cap %u B, dropped (trunc=%u)",
+                     (unsigned)out_len, (unsigned)s_ctx.enc_out_cap,
+                     (unsigned)atomic_load(&st_trunc));
+        }
+        atomic_fetch_add(&st_trunc, 1);
+        if (s_active) {
+            atomic_fetch_add(&s_drop_active, 1);
+        }
+        mark_idr_pending("trunc");
+        s_ok_streak = 0;
+        return true;
     }
     /* 编码器偶发"本次无输出"(仍在内部缓冲): 不能把 0 长度帧塞进 RTP 链路 */
     if (out_len == 0) {
@@ -937,8 +1018,9 @@ static bool feed_once(void)
     /* 大帧取证: 目标码率 2Mbps 下 P 帧平均 ~10KB, 但 30s 里会撞到 79~91KB 的帧,
      * 单帧按 pacing 就要发 59~68ms (= 1.7 个帧周期), 是发送侧 gapmax 的唯一来源。
      * 这里把大帧的类型/大小打出来, 才能判断是 IDR 太大还是 RC 让 P 帧失控。 */
+    bool has_idr = false;
     {
-        bool has_idr = nal_has_idr(s_ctx.enc_out, out_len);
+        has_idr = nal_has_idr(s_ctx.enc_out, out_len);
         if (has_idr) {
             atomic_fetch_add(&st_idr_real, 1);
         }
@@ -955,38 +1037,34 @@ static bool feed_once(void)
         }
     }
 
-    /* 7. 拷进发送池后入队 (编码输出缓冲单块复用, 必须先拷走) */
-    if (out_len > SEND_BUF_SIZE) {
-        static int64_t s_last_big_log;
-        int64_t now = esp_timer_get_time();
-        if (now - s_last_big_log > 2000000) {
-            s_last_big_log = now;
-            ESP_LOGW(TAG, "frame %u B > send block %u B, dropped (drop_big=%u)",
-                     (unsigned)out_len, (unsigned)SEND_BUF_SIZE, (unsigned)atomic_load(&st_drop_big));
-        }
-        atomic_fetch_add(&st_drop_big, 1);
-        if (s_active) {
-            atomic_fetch_add(&s_drop_active, 1);
-        }
-        s_ok_streak = 0;
-        return true;
+    /* 7. 拷进发送池后入队 (编码输出缓冲单块复用, 必须先拷走)。
+     * IDR 保护: 池/队列满时优先挤掉队首最老的 P 帧, 而不是丢掉 IDR;
+     * 非 IDR 被丢也会断参考链, 统一 mark_idr_pending, 等队列疏解后补 IDR。 */
+    int block = take_free_block();
+    if (block < 0 && has_idr && evict_oldest_p()) {
+        block = take_free_block();
     }
-    int block = take_free_block();   /* 先占位再入队 */
     if (block < 0) {
         atomic_fetch_add(&st_drop_pool, 1);
         if (s_active) {
             atomic_fetch_add(&s_drop_active, 1);
         }
+        mark_idr_pending(has_idr ? "drop idr pool" : "drop p pool");
         s_ok_streak = 0;
         return true;
     }
     memcpy(s_send_buf[block], s_ctx.enc_out, out_len);
-    if (frame_push(s_send_buf[block], (int)out_len, in.pts, block) != 0) {
+    bool pushed = (frame_push(s_send_buf[block], (int)out_len, in.pts, block, has_idr) == 0);
+    if (!pushed && has_idr && evict_oldest_p()) {
+        pushed = (frame_push(s_send_buf[block], (int)out_len, in.pts, block, has_idr) == 0);
+    }
+    if (!pushed) {
         release_block(block);
         atomic_fetch_add(&st_drop_queue, 1);
         if (s_active) {
             atomic_fetch_add(&s_drop_active, 1);
         }
+        mark_idr_pending(has_idr ? "drop idr queue" : "drop p queue");
         s_ok_streak = 0;
         return true;
     }
@@ -1045,7 +1123,8 @@ static bool feed_once(void)
                 ESP_LOGI(TAG, "[stats 30s] fps=%.1f fpsT=%d enc=%u (+%u) LAST=%u (+%u) "
                               "enc_ms=%.1f size=%u bitrate=%u IDR=%u "
                               "(qfull=%u poolfull=%u big=%u dupidr=%u idrKB=%u dec=%u) msync=%lldus feed=%lldus "
-                              "pgap=%lldus dqgap=%lldus encmax=%lldus msyncmax=%lldus big40=%u maxKB=%u idrReal=%u",
+                              "pgap=%lldus dqgap=%lldus encmax=%lldus msyncmax=%lldus big40=%u maxKB=%u idrReal=%u "
+                              "err=%u trunc=%u preempt=%u",
                          fps, v4l2_m2m_get_fps(), (unsigned)enc, (unsigned)enc_d,
                          (unsigned)lost, (unsigned)lost_d,
                          (float)atomic_load(&st_enc_us) / 1000.0f,
@@ -1063,7 +1142,10 @@ static bool feed_once(void)
                          (long long)st_encmax_us, (long long)st_msyncmax_us,
                          (unsigned)atomic_load(&st_big_frame),
                          (unsigned)(atomic_load(&st_max_frame) / 1024),
-                         (unsigned)atomic_load(&st_idr_real));
+                         (unsigned)atomic_load(&st_idr_real),
+                         (unsigned)atomic_load(&st_enc_err),
+                         (unsigned)atomic_load(&st_trunc),
+                         (unsigned)atomic_load(&st_drop_preempt));
                 st_pgapmax_us = 0;
                 st_dqgapmax_us = 0;
                 st_encmax_us = 0;
@@ -1364,7 +1446,13 @@ int v4l2_m2m_restart_session(int bps)
 /* 帧率变更钩子 (覆盖 video_fps.c 的弱符号)。
  * 直连路径必须把新 fps 写进编码器: 码控每帧预算 = bitrate/fps,
  * 只改抽帧比例而不同步 fps 的话, 总码率会同比缩水, 单帧比特并没变多。
- * set_fps 内部会重配 rc 并刷新 SPS 里的 timing_info, 需要在编码锁内做。 */
+ * set_fps 内部会重配码控 (rc_set_bt_fps), 需要编码锁。
+ * ⚠️ 它**不刷新 SPS timing_info**: 本工程的 SPS 没有 VUI, 帧率只影响 level_idc
+ * (1080p 在 15~29fps 同为 41), 所以改帧率既不需要也不应该强制 IDR ——
+ * 解码端靠 RTP 时间戳做节奏恢复。
+ * ⚠️ 这里用 portMAX_DELAY 等锁与 v4l2_m2m_set_bitrate 一致: 一次重配最多等一帧
+ * (36ms), 换来的是不会和 enc_process 抢参数句柄。所以控制环必须保持
+ * "≥10s 才改一次"的频率, 否则每次重配都会留下 100ms 级发帧空洞。 */
 void v4l2_m2m_fps_changed(int fps)
 {
     if (s_ctx.param == NULL) {
@@ -1393,4 +1481,29 @@ uint32_t v4l2_m2m_get_drop_active(void)
 int v4l2_m2m_get_bitrate(void)
 {
     return (int)atomic_load(&st_bitrate);
+}
+
+uint32_t v4l2_m2m_get_enc_err_count(void)
+{
+    return atomic_load(&st_enc_err);
+}
+
+uint32_t v4l2_m2m_get_drop_fps(void)
+{
+    return atomic_load(&st_drop_fps);
+}
+
+uint32_t v4l2_m2m_get_drop_pool(void)
+{
+    return atomic_load(&st_drop_pool);
+}
+
+uint32_t v4l2_m2m_get_drop_queue(void)
+{
+    return atomic_load(&st_drop_queue);
+}
+
+uint32_t v4l2_m2m_get_drop_big(void)
+{
+    return atomic_load(&st_trunc) + atomic_load(&st_drop_big);
 }

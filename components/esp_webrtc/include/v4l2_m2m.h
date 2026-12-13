@@ -21,15 +21,18 @@ extern "C" {
 /* ============ 编码参数 (编译期默认, 可调) ============ */
 #define M2M_WIDTH   1920
 #define M2M_HEIGHT  1080
-/* 编码帧率: **运行时可变**, 限定 [M2M_FPS_MIN, M2M_FPS_MAX], 默认 22。
+/* 编码帧率: **运行时可变**, 限定 [M2M_FPS_MIN, M2M_FPS_MAX], 默认 20。
  * 采集侧固定 M2M_SRC_FPS(25), 编码目标低于采集时由抽帧累加器按比例丢帧
  * (抽掉的不做 cache 同步也不编码, 直接 QBUF), 长期比例精确。
- * 2026-12-11: 帧率不再固定 —— ABR 在积压/弱网时逐档降到 20 (每帧比特变多,
- * 画面不再只靠降码率"变软"), 链路干净后回到 22; 外部也可随时调
- * v4l2_m2m_set_fps() 改档, 超出范围会被夹回。 */
-#define M2M_FPS_MIN     20
+ * 2026-12-12: 自动控制改成离散阶梯 {20, 18, 16, 15} (见 esp_webrtc.c fps_step):
+ * 稳定链路固定 20, 正常波动 20->18->16, 大面积劣化才到 15。
+ * 外部也可随时调 v4l2_m2m_set_fps() 手动改档 (可到 25), 超出范围会被夹回。 */
+#define M2M_FPS_MIN     15
 #define M2M_FPS_MAX     25
-#define M2M_FPS_DEFAULT 22
+#define M2M_FPS_DEFAULT 20
+/* 自动控制上限: ABR 只在 [MIN, AUTO_MAX] 内调节, 稳定时固定 20;
+ * 22/25 只允许外部手动设置 (v4l2_m2m_set_fps)。 */
+#define M2M_FPS_AUTO_MAX 20
 /* 采集侧实际帧率 (SC2336 + ISP 输出)。抽帧比例的分母。 */
 #define M2M_SRC_FPS 25
 /* ⚠️ esp_video 2.3.0 的 h264 设备用 `.fps = h264_video->gop`
@@ -139,8 +142,8 @@ int v4l2_m2m_get_bitrate(void);
 /**
  * @brief 运行时设置编码目标帧率 (抽帧比例随之改变).
  *
- * 帧率不再是编译期常量: 目标值夹在 [M2M_FPS_MIN(20), M2M_FPS_MAX(25)] 内,
- * 默认 M2M_FPS_DEFAULT(22)。实际采集仍固定 25fps, 编码侧按比例抽帧。
+ * 帧率不再是编译期常量: 目标值夹在 [M2M_FPS_MIN(15), M2M_FPS_MAX(25)] 内,
+ * 默认 M2M_FPS_DEFAULT(20)。实际采集仍固定 25fps, 编码侧按比例抽帧。
  * 直连 esp_h264 路径会同步更新编码器 fps (码控每帧预算 = bitrate/fps),
  * 所以降帧率换来的是每帧更多比特, 而不是总码率同比缩水。
  *
@@ -150,11 +153,38 @@ int v4l2_m2m_get_bitrate(void);
  */
 int v4l2_m2m_set_fps(int fps);
 
-/** @brief 当前编码目标帧率 (20~25, 默认 22)。 */
+/** @brief 当前编码目标帧率 (15~25, 默认 20)。 */
 int v4l2_m2m_get_fps(void);
+
+/**
+ * @brief 自动控制改档 (ABR 专用): 限定 [M2M_FPS_MIN, M2M_FPS_AUTO_MAX]。
+ *        手动模式下调用无效 (返回当前值), 保证外部设置优先。
+ */
+int v4l2_m2m_set_fps_auto(int fps);
+
+/** @brief 当前是否处于手动帧率模式 (外部调用过 v4l2_m2m_set_fps)。 */
+bool v4l2_m2m_fps_is_manual(void);
+
+/** @brief 清除手动模式 (恢复自动控制; 新会话/外部显式请求时用)。 */
+void v4l2_m2m_fps_clear_manual(void);
 
 /** @brief 帧率变更通知 (内部钩子: 直连路径覆盖它同步 esp_h264 的 fps)。 */
 void v4l2_m2m_fps_changed(int fps);
+
+/** @brief 编码器错误累计 (frame_done 超时/其他), ABR 用于 FAULT 门控。 */
+uint32_t v4l2_m2m_get_enc_err_count(void);
+
+/** @brief 主动抽帧累计 (fps 对齐), 不属于压力信号。 */
+uint32_t v4l2_m2m_get_drop_fps(void);
+
+/** @brief 发送池耗尽丢帧累计 (背压信号)。 */
+uint32_t v4l2_m2m_get_drop_pool(void);
+
+/** @brief 发送队列满丢帧累计 (背压信号)。 */
+uint32_t v4l2_m2m_get_drop_queue(void);
+
+/** @brief 单帧超过缓冲区被丢弃/截断累计 (编码超发信号)。 */
+uint32_t v4l2_m2m_get_drop_big(void);
 
 /**
  * @brief 强制下一帧为 IDR (I_PERIOD=1 持续 FORCE_IDR_MS 后自动恢复 M2M_I_PERIOD).

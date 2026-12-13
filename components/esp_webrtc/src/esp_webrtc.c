@@ -179,6 +179,10 @@ extern int udp_tx_enobufs(void);
  *               恢复后自动爬回", 不依赖 REMB/TWCC。
  */
 #define ABR_PRESSURE_ENOBUFS 5     /* 5s 窗口 UDP ENOBUFS 增量 >=5 -> 链路被挤压 */
+/* ⚠️ 本工程走 rtc_peer, udp_tx_enobufs() 是 esp_peer 的弱钩子, 在 RTC 路径**恒为 0**;
+ * 真正的"本地发送失败"由 rtc_link_tx_fail_count() 统计 (sendto ENOBUFS/EIO 最终失败
+ * + 其他硬错误, 含重传包)。5s 窗口 20 包 ≈ 300pkt/s 的 1.3%, 低于它算抖动噪声。 */
+#define ABR_PRESSURE_TXFAIL  20
 #define ABR_PRESSURE_DROPS   8     /* 5s 窗口有观看者丢帧增量 >=8 才降档
                                     * (LAN 瞬时 send_pool 抖动也会丢 3~5 帧, 阈值太低会误降) */
 #define ABR_CLEAN_WINS       2     /* 连续 2 个干净窗口 (10s) 就试探加回
@@ -214,17 +218,33 @@ extern int udp_tx_enobufs(void);
 #define ABR_REMB_HEADROOM    92             /* 只用到 REMB 的 92%, 留余量 */
 #define ABR_REMB_ALPHA       4              /* EMA: new = (old*3 + sample)/4 */
 
-/* ---------------- 帧率自适应 (2026-12-11) ----------------
- * 帧率不再是编译期常量: 目标值运行时可调, 限定 [M2M_FPS_MIN(20), M2M_FPS_MAX(25)],
- * 默认 M2M_FPS_DEFAULT(22)。ABR 只用 20~22 这一段:
- *   - 积压/弱网连续 2 个窗口确认后 -> 每 10s 降 1fps, 最低 20;
- *   - 连续 2 个干净窗口 (10s) -> 回升 1fps, 最高回到 22。
- * 降帧率时 esp_h264 的码控会同步重配, 单帧预算 = bitrate/fps 变大,
- * 所以弱网时先"少发一点、每帧更实", 而不是只把码率压到画面发软。
- * 上限 25 只留给外部显式调用, 自动控制不主动超过 22。 */
-#define ABR_FPS_STEP_HOLD_MS 10000
-#define ABR_FPS_PRESSURE_WINS 2   /* 连续 2 个压力窗口 (10s) 才降, 挡瞬时抖动 */
-#define ABR_FPS_RECOVER_WINS  2   /* 连续 2 个干净窗口 (10s) 才回升 */
+/* ---------------- 帧率自适应 (2026-12-12 重构: 离散阶梯 20/18/16/15) ----------------
+ * 目标: 网络稳定钉在 20fps; 正常波动依次 20->18->16; 大面积劣化才到 15。
+ *
+ * 为什么用离散阶梯而不是 ±1fps 连续爬:
+ *   esp_h264 每次 set_fps 都要拿编码锁重配码控, 在 36ms/帧的预算里会造成一次
+ *   ~100ms 的发帧空洞 (实测 gapmax 98~185ms)。抖动期连续爬 = 自己造空洞 ->
+ *   自己造乱序/NACK -> 自己再降一次。阶梯只有 4 档, 一次会话真正变更次数是个位数。
+ *
+ * 判决 (每 5s 一个窗口, 与 ABR 同源):
+ *   L4 灾难 (ENOBUFS>=15 或 cum+>=20 或本地丢帧>=30) -> 直接降到 15
+ *   L3 重度 (cum 在涨 且 (fraction>=8% 或 nack>=25/s); 或 ENOBUFS>=5) -> 2 窗口降一档
+ *   L2 轻度 (cum 在涨 且 (fraction>=2% 或 nack>=10/s); 或本地丢帧>=8)  -> 2 窗口降一档
+ *   L0 干净 -> 3 窗口升一档; 升档后有 20s 试用期, 期内受压立刻退回并退避
+ * 编码器 FAULT (err 计数增长) 单独处理: **不改帧率** —— 实测 err=-3 是 frame_done
+ * 1s 超时, 与目标帧率无关, 改 fps 只会多加一次编码锁重配, 让空洞更长。
+ */
+#define FPS_LADDER_N       4
+#define FPS_SETTLE_MS      5000     /* 变更后跳过下一个窗口, 不吃自己的瞬态 */
+#define FPS_CHANGE_HOLD_MS 10000    /* 两次变更最小间隔 (与码率变更冷却一致) */
+#define FPS_DOWN_WINS      2        /* 连续 2 个压力窗口才降一档 */
+#define FPS_UP_WINS        3        /* 连续 3 个干净窗口才升一档 */
+#define FPS_PROBATION_MS   20000    /* 升档试用期 */
+#define FPS_UPFAIL_MAX     3        /* 试用期失败后额外需要等待的窗口数上限 */
+#define FPS_SEVERE_ENOBUFS 15
+#define FPS_SEVERE_TXFAIL  60
+#define FPS_SEVERE_CUM     20
+#define FPS_SEVERE_DROPS   30
 
 static uint32_t s_ab_cur;          /* 当前码率 */
 static uint32_t s_ab_ceiling;      /* 应用层静态档位 (0 = 需重新武装) */
@@ -237,11 +257,16 @@ static int64_t  s_ab_last_change_ms; /* 上次码率变更时刻 (变更冷却�
 static uint32_t s_ab_enobufs;      /* 上次采样的 ENOBUFS 累计值 */
 static uint32_t s_ab_drops;        /* 上次采样的丢帧累计值 */
 static uint32_t s_ab_nack;         /* 上次采样的视频 NACK 累计值 (算 NACK/s) */
+static uint32_t s_ab_txfail;       /* 上次采样的本地发送失败累计值 */
 static uint32_t s_ab_cum;          /* 上次采样的 RR 累计丢包数 (算真实丢包增量) */
-static int      s_ab_fps = M2M_FPS_DEFAULT;  /* 当前编码目标帧率 (20~22, 默认 22) */
-static int      s_ab_fps_clean_wins;   /* 帧率回升的连续干净窗口计数 */
-static int      s_ab_fps_press_wins;   /* 帧率下降的连续压力窗口计数 */
-static int64_t  s_ab_last_fps_change_ms; /* 上次帧率变更时刻 (变更冷却用) */
+static const int s_fps_ladder[FPS_LADDER_N] = { 20, 18, 16, 15 };
+static int      s_fps_lvl;             /* 当前阶梯下标 (0=20fps 稳态, 3=15fps 保命) */
+static int      s_fps_down_wins;       /* 连续压力窗口计数 */
+static int      s_fps_up_wins;         /* 连续干净窗口计数 */
+static int      s_fps_upfail;          /* 试用期失败次数 (升档退避窗口数) */
+static int64_t  s_fps_last_change_ms;  /* 上次帧率变更时刻 */
+static int64_t  s_fps_probation_ms;    /* 试用期到期时刻, 0 = 不在试用期 */
+static uint32_t s_fps_last_enc_err;    /* 上次采样的编码器错误累计 (FAULT 判据) */
 static int64_t  s_last_vid_send_ms;/* 最近一次真正发出视频帧的时刻 (判"有人在看") */
 static bool     s_vid_frame_ready;  /* 上一轮取到了视频帧 -> 发送循环不必 sleep */
 /* 视频帧发送间隔的最大值 (µs), 每 30s 汇总后清零。用于区分「设备侧停发」与
@@ -276,6 +301,126 @@ static uint32_t abr_floor(uint32_t ceiling)
     return floor;
 }
 
+/* ---- 帧率阶梯: 应用一档并打点 ---- */
+static void fps_apply(int lvl, int64_t now_ms, const char *why, const char *detail)
+{
+    int old = s_fps_ladder[s_fps_lvl];
+    int fps = s_fps_ladder[lvl];
+    s_fps_lvl = lvl;
+    s_fps_last_change_ms = now_ms;
+    s_fps_down_wins = 0;
+    s_fps_up_wins = 0;
+    if (lvl == 0) {
+        s_fps_probation_ms = 0;   /* 回到稳态档, 试用期无意义 */
+    }
+    v4l2_m2m_set_fps_auto(fps);
+    if (fps < old) {
+        ESP_LOGW(TAG, "FPSM %s %d->%d (%s)", why, old, fps, detail);
+    } else {
+        ESP_LOGI(TAG, "FPSM %s %d->%d (%s)", why, old, fps, detail);
+    }
+}
+
+/* 帧率控制环: 每 5s 一次, 输入是 abr_step 已经算好的同一份窗口指标。
+ * 与码率环分离的关键: 码率可以快降快升(改码率只动码控参数), 帧率不行 ——
+ * 改帧率要重配编码器并产生一次发帧空洞, 所以必须有滞回、试用期和退避。 */
+static void fps_step(int64_t now_ms, uint32_t enobufs_d, uint32_t txfail_d, uint32_t drops_d,
+                     uint32_t frac_pct, uint32_t nack_per_s, uint32_t cum_d)
+{
+    /* 外部手动钉住帧率 (v4l2_m2m_set_fps) 时自动控制完全让位, 否则日志会出现
+     * "FPSM 20->18" 而实际值没变 —— 现场会按日志误判。 */
+    if (v4l2_m2m_fps_is_manual()) {
+        return;
+    }
+    char d[128];
+    snprintf(d, sizeof(d), "enobufs+%u txfail+%u drops+%u rr=%u%% nack=%u/s cum+%u lvl=%d/%d",
+             (unsigned)enobufs_d, (unsigned)txfail_d, (unsigned)drops_d, (unsigned)frac_pct,
+             (unsigned)nack_per_s, (unsigned)cum_d, s_fps_lvl, FPS_LADDER_N - 1);
+
+    /* ---- FAULT 门: 编码器自身故障与网络无关, 只冻结帧率控制 ---- */
+    uint32_t err_now = v4l2_m2m_get_enc_err_count();
+    if (err_now != s_fps_last_enc_err) {
+        s_fps_last_enc_err = err_now;
+        s_fps_down_wins = 0;
+        s_fps_up_wins = 0;
+        ESP_LOGW(TAG, "FPSM hold (enc err total=%u, not a network signal)", (unsigned)err_now);
+        return;
+    }
+
+    /* 与 ABR 一致的拥塞分级。⚠️ 不能只看 fraction: 镜头抖动时 P 帧从 10KB 涨到
+     * 40~90KB, 单周期 fraction 顶到 8%+ 而 cum 不涨(包最后都到了), 那时候降帧率
+     * 等于用"卡顿"换一个本来就不存在的问题。 */
+    bool lossy = (cum_d >= 3);
+    bool press = (enobufs_d >= ABR_PRESSURE_ENOBUFS) ||
+                 (txfail_d >= ABR_PRESSURE_TXFAIL) ||
+                 (lossy && ((frac_pct >= 2) || (nack_per_s >= 10))) ||
+                 (drops_d >= ABR_PRESSURE_DROPS);
+    bool severe = (enobufs_d >= FPS_SEVERE_ENOBUFS) || (txfail_d >= FPS_SEVERE_TXFAIL) ||
+                  (cum_d >= FPS_SEVERE_CUM) || (drops_d >= FPS_SEVERE_DROPS);
+
+    /* ---- 灾难档: 不等两个窗口, 直接到 15fps ---- */
+    if (severe && s_fps_lvl != FPS_LADDER_N - 1 &&
+        now_ms - s_fps_last_change_ms >= FPS_SETTLE_MS) {
+        s_fps_probation_ms = 0;
+        s_fps_upfail = 0;
+        fps_apply(FPS_LADDER_N - 1, now_ms, "severe", d);
+        return;
+    }
+
+    if (press) {
+        s_fps_up_wins = 0;
+        /* 试用期失守: 立刻退回上一档, 并记一次失败 (下次升档要多等几个窗口),
+         * 避免在临界链路上 20<->18 每 30s 反复横跳。 */
+        if (s_fps_probation_ms != 0) {
+            s_fps_probation_ms = 0;
+            if (s_fps_upfail < FPS_UPFAIL_MAX) {
+                s_fps_upfail++;
+            }
+            if (s_fps_lvl < FPS_LADDER_N - 1 &&
+                now_ms - s_fps_last_change_ms >= FPS_SETTLE_MS) {
+                fps_apply(s_fps_lvl + 1, now_ms, "probation-fail", d);
+            }
+            return;
+        }
+        if (s_fps_lvl < FPS_LADDER_N - 1) {
+            s_fps_down_wins++;
+            if (s_fps_down_wins >= FPS_DOWN_WINS &&
+                now_ms - s_fps_last_change_ms >= FPS_CHANGE_HOLD_MS) {
+                fps_apply(s_fps_lvl + 1, now_ms, "down", d);
+            }
+        } else {
+            s_fps_down_wins = 0;   /* 已在 15fps 保命档 */
+        }
+        return;
+    }
+
+    /* ---- 干净窗口 ---- */
+    s_fps_down_wins = 0;
+    if (s_fps_probation_ms != 0) {
+        if (now_ms < s_fps_probation_ms) {
+            return;                     /* 试用期内不叠加升档 */
+        }
+        s_fps_probation_ms = 0;         /* 试用期顺利通过 */
+        if (s_fps_upfail > 0) {
+            s_fps_upfail--;             /* 成功一次就衰减退避 */
+        }
+    }
+    if (s_fps_lvl == 0) {
+        s_fps_up_wins = 0;
+        return;
+    }
+    s_fps_up_wins++;
+    /* 上次升档被打回过 -> 多等 upfail 个窗口再试 */
+    if (s_fps_up_wins < FPS_UP_WINS + s_fps_upfail) {
+        return;
+    }
+    if (now_ms - s_fps_last_change_ms < FPS_CHANGE_HOLD_MS) {
+        return;
+    }
+    fps_apply(s_fps_lvl - 1, now_ms, "up", d);
+    s_fps_probation_ms = now_ms + FPS_PROBATION_MS;
+}
+
 /* 每 5s 调用一次 (与 VID 统计窗口同源)
  *
  * 智能动态码率 (2026-12-01): 闭环控制, 不再只会在静态档位下面打转。
@@ -296,6 +441,9 @@ static void abr_step(webrtc_t *rtc, int64_t now_ms)
     uint32_t drops_d = drops - s_ab_drops;
     s_ab_enobufs = enobufs;
     s_ab_drops = drops;
+    uint32_t txfail = rtc_link_tx_fail_count();
+    uint32_t txfail_d = txfail - s_ab_txfail;
+    s_ab_txfail = txfail;
 
     /* ---- 路径 + REMB 快照。get_debug 取不到锁时返回全 0, 用 remote_port 判定快照有效 ---- */
     static rtc_link_debug_t dbg;      /* 结构较大, 不放任务栈 */
@@ -352,15 +500,19 @@ static void abr_step(webrtc_t *rtc, int64_t now_ms)
         s_ab_clean_wins = 0;
         s_ab_armed_ms = now_ms;
         s_ab_last_change_ms = now_ms;
-        /* 新会话从默认帧率起手 (上一会话降过档不留进来) */
-        s_ab_fps = M2M_FPS_DEFAULT;
-        s_ab_fps_clean_wins = 0;
-        s_ab_fps_press_wins = 0;
-        s_ab_last_fps_change_ms = now_ms;
-        v4l2_m2m_set_fps(s_ab_fps);
+        /* 新会话从稳态档 (20fps) 起手, 上一会话降过的档不带进来 */
+        s_fps_lvl = 0;
+        s_fps_down_wins = 0;
+        s_fps_up_wins = 0;
+        s_fps_upfail = 0;
+        s_fps_probation_ms = 0;
+        s_fps_last_change_ms = now_ms;
+        s_fps_last_enc_err = v4l2_m2m_get_enc_err_count();
+        v4l2_m2m_set_fps_auto(s_fps_ladder[0]);
         /* 新会话的基线: 不重置的话第一轮会把整条历史 NACK / cum 当成「刚刚发生」 */
         rtc_link_rr_stats(NULL, &s_ab_cum, NULL, NULL);
         s_ab_nack = rtc_link_nack_count();
+        s_ab_txfail = rtc_link_tx_fail_count();
         v4l2_m2m_set_bitrate((int)s_ab_cur);
         ESP_LOGI(TAG, "ABR armed: tier=%ukbps start=%ukbps upper=%ukbps floor=%ukbps path=%s",
                  (unsigned)(app / 1024), (unsigned)(s_ab_cur / 1024),
@@ -406,48 +558,12 @@ static void abr_step(webrtc_t *rtc, int64_t now_ms)
      * 运动突发改由上方帧率自适应 (22->20, 每帧预算 +10%) 吸收。
      * ⚠️ ENOBUFS 保留独立触发: 它是本地发送队列真的溢出, 不能等对端丢包才降。 */
     bool heavy = (enobufs_d >= ABR_PRESSURE_ENOBUFS) ||
+                 (txfail_d >= ABR_PRESSURE_TXFAIL) ||
                  (lossy && ((frac_pct >= 8) || (nack_per_s >= 25)));
     bool light = lossy && ((frac_pct >= 2) || (nack_per_s >= 10));
 
-    /* ---- 帧率自适应: 压力持续时 22 -> 20 逐档降, 干净后逐档回 22 ----
-     * 与码率共用压力信号, 但更保守: 连续 2 个窗口 (10s) 确认压力才降,
-     * 连续 2 个干净窗口才升, 且两档变更间隔 >=10s —— 避免 ABR 把帧率
-     * 当码率一样快降快升。降帧率让码控的单帧预算 (bitrate/fps) 变大,
-     * 这是"画面变实"的直接来源, 上限仍是默认 22, 不自动超过。 */
-    bool fps_pressure = heavy || (drops_d >= ABR_PRESSURE_DROPS);
-    if (fps_pressure) {
-        if (s_ab_fps_press_wins < 100) {
-            s_ab_fps_press_wins++;
-        }
-        s_ab_fps_clean_wins = 0;
-    } else {
-        s_ab_fps_press_wins = 0;
-        if (s_ab_fps < M2M_FPS_DEFAULT) {
-            if (s_ab_fps_clean_wins < 100) {
-                s_ab_fps_clean_wins++;
-            }
-        } else {
-            s_ab_fps_clean_wins = 0;
-        }
-    }
-    if (now_ms - s_ab_last_fps_change_ms >= ABR_FPS_STEP_HOLD_MS) {
-        if (s_ab_fps_press_wins >= ABR_FPS_PRESSURE_WINS && s_ab_fps > M2M_FPS_MIN) {
-            s_ab_fps--;
-            s_ab_fps_press_wins = 0;
-            s_ab_last_fps_change_ms = now_ms;
-            v4l2_m2m_set_fps(s_ab_fps);
-            ESP_LOGW(TAG, "ABR fps down -> %d (enobufs+%u drops+%u rr=%u%% nack=%u/s)",
-                     s_ab_fps, (unsigned)enobufs_d, (unsigned)drops_d,
-                     (unsigned)frac_pct, (unsigned)nack_per_s);
-        } else if (s_ab_fps_clean_wins >= ABR_FPS_RECOVER_WINS &&
-                   s_ab_fps < M2M_FPS_DEFAULT) {
-            s_ab_fps++;
-            s_ab_fps_clean_wins = 0;
-            s_ab_last_fps_change_ms = now_ms;
-            v4l2_m2m_set_fps(s_ab_fps);
-            ESP_LOGI(TAG, "ABR fps up -> %d (clean)", s_ab_fps);
-        }
-    }
+    /* ---- 帧率阶梯控制 (20/18/16/15): 与码率分开决策, 见 fps_step 顶部说明 ---- */
+    fps_step(now_ms, enobufs_d, txfail_d, drops_d, frac_pct, nack_per_s, cum_d);
 
     uint32_t next = s_ab_cur;
     const char *why = NULL;
@@ -507,9 +623,10 @@ static void abr_step(webrtc_t *rtc, int64_t now_ms)
                  (unsigned)(s_ab_cur / 1024), (unsigned)(upper / 1024),
                  (unsigned)(s_remb_avg / 1024), (unsigned)(floor / 1024));
     } else {
-        ESP_LOGW(TAG, "ABR %s -> %ukbps (rr=%u%% cum+%u nack=%u/s enobufs+%u rr_cnt=%u upper=%uk remb=%uk)",
+        ESP_LOGW(TAG, "ABR %s -> %ukbps (rr=%u%% cum+%u nack=%u/s enobufs+%u txfail+%u rr_cnt=%u upper=%uk remb=%uk)",
                  why ? why : "?", (unsigned)(s_ab_cur / 1024), (unsigned)frac_pct,
-                 (unsigned)cum_d, (unsigned)nack_per_s, (unsigned)enobufs_d, (unsigned)rr_cnt,
+                 (unsigned)cum_d, (unsigned)nack_per_s, (unsigned)enobufs_d,
+                 (unsigned)txfail_d, (unsigned)rr_cnt,
                  (unsigned)(upper / 1024), (unsigned)(s_remb_avg / 1024));
     }
 }
@@ -790,6 +907,26 @@ void media_send_task(void *arg)
             }
             s_last_block = rtc->vid_send_block;
         }
+        /* PLI 轮询 -> 立刻编码一个 IDR。
+         * ⚠️ 之前 PLI 只计数不响应: 丢一个 IDR/I 帧, 浏览器解码链断, 只能等下一个
+         * GOP (100 帧 ≈ 5s) 才恢复, 用户看到的就是"画面定格然后跳一下"。
+         * 200ms 轮询一次足够: PLI 本身就带 1s 级冗余 (浏览器会重发), 而每次轮询
+         * 都要拿一次会话锁, 放太勤纯属浪费发送任务的余量。 */
+        {
+            static uint32_t s_last_pli_seen = 0;
+            static uint32_t s_last_pli_poll = 0;
+            uint32_t now_t = esp_log_timestamp();
+            if (now_t - s_last_pli_poll >= 200) {
+                s_last_pli_poll = now_t;
+                uint32_t p = rtc_link_pli_count();
+                if (p != s_last_pli_seen) {
+                    s_last_pli_seen = p;
+                    extern void v4l2_m2m_force_keyframe(void);
+                    v4l2_m2m_force_keyframe();
+                    ESP_LOGW(TAG, "PLI (total=%u) -> force IDR", (unsigned)p);
+                }
+            }
+        }
         /* ⚠️ 这里曾经无条件 sleep 10ms(1 tick)。HZ=100 时那是真实的 10ms 死时间,
          * 叠加每帧发送的 13ms pacing, 单帧占用 24ms, 一旦遇到 IDR(15 包=27ms) 就
          * 追不上 40ms 的帧周期 -> 帧队列满 -> qfull 持续增长(实测 30s 丢 14 帧)。
@@ -869,12 +1006,16 @@ void media_send_task(void *arg)
 #if CONFIG_ESP_WEBRTC_VIDEO_ENC_DIRECT
                     /* ABR 状态必须是 LOGI: release 固件 CONFIG_LOG_MAXIMUM_LEVEL=3,
                      * LOGD 会被编译期裁掉, 现场就无法判断控制环到底在不在跑。 */
-                    ESP_LOGI(TAG, "ABR 30s: cur=%uk upper=%uk tier=%uk remb=%uk floor=%uk wins=%d gated=%d path=%s",
+                    ESP_LOGI(TAG, "ABR 30s: cur=%uk upper=%uk tier=%uk remb=%uk floor=%uk wins=%d gated=%d path=%s "
+                                  "fps=%d(lvl%d) dw=%d uw=%d upfail=%d prob=%d",
                              (unsigned)(s_ab_cur / 1024), (unsigned)(s_ab_upper / 1024),
                              (unsigned)(s_ab_ceiling / 1024), (unsigned)(s_remb_avg / 1024),
                              (unsigned)(abr_floor(s_ab_ceiling) / 1024), s_ab_clean_wins,
                              (esp_timer_get_time() / 1000 - s_last_vid_send_ms) > 3000,
-                             s_ab_relay ? "RELAY" : "P2P");
+                             s_ab_relay ? "RELAY" : "P2P",
+                             s_fps_ladder[s_fps_lvl], s_fps_lvl, s_fps_down_wins,
+                             s_fps_up_wins, s_fps_upfail,
+                             (s_fps_probation_ms != 0));
                     /* 接收侧真值 (浏览器 RR + NACK + 重传): 这是唯一不受本机日志影响的
                      * 空口质量证据 —— packetsLost 低但 NACK/重传高 = 包到了但到得太晚,
                      * 浏览器帧重组超时丢帧 (表现为 framesReceived 低于 25fps)。 */
@@ -882,6 +1023,7 @@ void media_send_task(void *arg)
                         static uint32_t s_last_nack = 0, s_last_retx_ok = 0, s_last_retx_miss = 0;
                         static uint32_t s_last_pli = 0, s_last_txf = 0, s_last_txp = 0;
                         static uint32_t s_last_sdrop = 0, s_last_txerr = 0;
+                        static uint32_t s_last_nseq = 0, s_last_txfail = 0;
                         uint32_t fl = 0, cl = 0, rn = 0, jit = 0, rtx_ok = 0, rtx_miss = 0;
                         uint32_t rtx_future = 0, rtx_old = 0, txf = 0, txp = 0;
                         rtc_link_rr_stats(&fl, &cl, &rn, &jit);
@@ -889,6 +1031,8 @@ void media_send_task(void *arg)
                         rtc_link_tx_counters(&txf, &txp);
                         uint32_t nk = rtc_link_nack_count();
                         uint32_t pl = rtc_link_pli_count();
+                        uint32_t nseq = rtc_link_nack_seq_count();
+                        uint32_t txfail = rtc_link_tx_fail_count();
                         uint32_t rl_lim = 0, rl_nf = 0, rl_back = 0, rl_dup = 0;
                         rtc_link_retx_stats_alt(&rl_lim, &rl_nf, &rl_back, &rl_dup);
                         static uint32_t s_last_lim = 0, s_last_nf = 0, s_last_dup = 0;
@@ -898,11 +1042,12 @@ void media_send_task(void *arg)
                          * sd 涨 = 丢在自家发送路径, 而不是空口。 */
                         rtc_link_debug_t dbg2;
                         rtc_link_get_debug(&dbg2);
-                        ESP_LOGI(TAG, "RX 30s: rr=%u fl=%.2f%% cum=%u jit=%ums nack=+%u "
+                        ESP_LOGI(TAG, "RX 30s: rr=%u fl=%.2f%% cum=%u jit=%ums nack=+%u nseq=+%u "
                                       "retx=+%u/+%u (miss%u f%u o%u lim+%u nf+%u dup+%u back%u) pli=+%u remb=%uk "
-                                      "tx=+%uf/+%up sd=+%u te=+%u",
+                                      "tx=+%uf/+%up sd=+%u te=+%u txfail=+%u",
                                  (unsigned)rn, (double)fl * 100.0 / 256.0, (unsigned)cl,
                                  (unsigned)(jit / 90), (unsigned)(nk - s_last_nack),
+                                 (unsigned)(nseq - s_last_nseq),
                                  (unsigned)(rtx_ok - s_last_retx_ok),
                                  (unsigned)(rtx_miss - s_last_retx_miss), (unsigned)rtx_miss,
                                  (unsigned)rtx_future, (unsigned)rtx_old,
@@ -912,8 +1057,11 @@ void media_send_task(void *arg)
                                  (unsigned)(rtc_link_remb_bps() / 1024),
                                  (unsigned)(txf - s_last_txf), (unsigned)(txp - s_last_txp),
                                  (unsigned)(dbg2.sdrop - s_last_sdrop),
-                                 (unsigned)(dbg2.tx_err - s_last_txerr));
+                                 (unsigned)(dbg2.tx_err - s_last_txerr),
+                                 (unsigned)(txfail - s_last_txfail));
                         s_last_nack = nk;
+                        s_last_nseq = nseq;
+                        s_last_txfail = txfail;
                         s_last_retx_ok = rtx_ok;
                         s_last_retx_miss = rtx_miss;
                         s_last_lim = rl_lim;

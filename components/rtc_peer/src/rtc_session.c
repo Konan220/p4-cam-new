@@ -33,6 +33,10 @@
 
 /* 全局 RTP 发送计数 (单调递增, 不受 rejoin 影响; 供 __query('video') 诊断) */
 uint32_t g_rtp_pkts_sent = 0;
+/* ABR 观测口径: 视频 NACK 请求的重传序号总个数 (PID + BLP 置位数) */
+uint32_t g_nack_seq_rx = 0;
+/* sendto 的硬错误 (非 ENOBUFS/EAGAIN), 含 SRTP 之前的地址解析失败等 */
+uint32_t g_rtp_tx_err = 0;
 uint32_t g_rtp_pkt_err = 0;
 /* 发送路径分阶段耗时累计 (send_rtp_raw, 30s 打印一次) */
 static uint32_t g_prof_n, g_prof_srtp, g_prof_dbg, g_prof_retx, g_prof_snd;
@@ -760,6 +764,7 @@ static void send_raw_to(rtc_session_t *s, const uint8_t *buf, int len,
                 esp_rom_delay_us(500);
             } else {
                 s->st.tx_err++;
+                g_rtp_tx_err++;
             }
         }
     }
@@ -1914,7 +1919,13 @@ static void handle_rtcp(rtc_session_t *s, const uint8_t *buf, int len)
                         continue;   /* 只取视频流的报告, 音频丢包不该影响视频码率 */
                     }
                     s->st.rr_frac_lost = b[4];
-                    s->st.rr_cum_lost = ((uint32_t)b[5] << 16) | ((uint32_t)b[6] << 8) | b[7];
+                    /* RTCP cum_lost 是**有符号 24bit** (RFC 3550): NACK 重传补齐后浏览器
+                     * 会把数改小。按无符号解析时 reduction 会让 cum_d 变成巨大的正数,
+                     * ABR 会误判成"突然狂丢包"而砸码率, 所以必须符号扩展。 */
+                    {
+                        uint32_t raw = ((uint32_t)b[5] << 16) | ((uint32_t)b[6] << 8) | (uint32_t)b[7];
+                        s->st.rr_cum_lost = (uint32_t)((int32_t)(raw << 8) >> 8);
+                    }
                     s->st.rr_jitter_us = ((uint32_t)b[12] << 24) | ((uint32_t)b[13] << 16) |
                                          ((uint32_t)b[14] << 8) | (uint32_t)b[15];
                 }
@@ -1929,6 +1940,17 @@ static void handle_rtcp(rtc_session_t *s, const uint8_t *buf, int len)
                  * 把它算进 nack_rx 会让 ABR 误判视频链路拥塞而白白降码率。 */
                 if (mssrc == s->video_ssrc) {
                     s->st.nack_rx++;
+                    /* 真正关心的是「被请求重传的包数」而不是 RTCP 包数: 一次 NACK 可以
+                     * 带 16 个 FCI 项 x 17 个序号。丢包率/拥塞等级都用这个口径。 */
+                    const uint8_t *f = pt_buf + off + 12;
+                    int fll = plen - 12;
+                    uint32_t seqs = 0;
+                    for (int k = 0; k + 4 <= fll; k += 4) {
+                        uint16_t blp = (uint16_t)(((uint16_t)f[k + 2] << 8) | f[k + 3]);
+                        seqs += 1u + (uint32_t)__builtin_popcount((unsigned)blp);
+                    }
+                    s->st.nack_seq_rx += seqs;
+                    g_nack_seq_rx += seqs;
                 }
                 const uint8_t *fci = pt_buf + off + 12;
                 int fl = plen - 12;

@@ -55,6 +55,7 @@ typedef struct {
     uint32_t rtcp_rx;
     uint32_t pli_rx;
     uint32_t nack_rx;
+    uint32_t nack_seq_rx;    /* 视频 NACK 请求的重传序号个数 (PID + BLP popcount) */
     /* 浏览器最近一次 REMB 带宽估计 (bps), 0 = 未收到。
      * Chrome 约每 1~2 秒发一次, 是判断「链路能给多少带宽」的第一手信号。 */
     uint32_t remb_bps;
